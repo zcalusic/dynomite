@@ -124,21 +124,21 @@ jobs:
       fail-fast: false
       matrix:
         backend:
-          - name: Valkey 9.2.0
-            url: https://github.com/valkey-io/valkey/archive/refs/tags/9.2.0.tar.gz
-            sha256: a02cb44db1269b699629e419d4949e6e51e984b1f0e9a984e8ee1e1b3b7cc36f
+          - name: Valkey 9.2.1
+            url: https://github.com/valkey-io/valkey/archive/refs/tags/9.2.1.tar.gz
+            sha256: fec5d34ac6f5c7f35cddcaae368734d8a789f1af2f7c29853e790f093d848d71
             packages: ca-certificates curl
             server: /opt/backend/bin/valkey-server
-          - name: Redis 8.12.0
-            url: https://github.com/redis/redis/archive/refs/tags/8.12.0.tar.gz
-            sha256: 07e2477372566acf587e32c1abc8af088ad901fb2c725388ec9a5bef29c47319
+          - name: Redis 8.12.1
+            url: https://github.com/redis/redis/archive/refs/tags/8.12.1.tar.gz
+            sha256: dd744f4526db575422fe2c36f8444c4c23c5d20ed7ba472be08f2d66d98ada42
             packages: ca-certificates curl
             server: /opt/backend/bin/redis-server
           - &memcached
-            name: memcached 1.6.45
-            url: https://www.memcached.org/files/memcached-1.6.45.tar.gz
-            sha256: d362c64e6d8d5287153501eabf7c85b4a761432fbf53f5d7b085d0bb1653c1dd
-            packages: ca-certificates curl libevent-dev
+            name: memcached 1.6.46
+            url: https://www.memcached.org/files/memcached-1.6.46.tar.gz
+            sha256: a2a91689bfef6b773d7c7d4ddeaf9ceaf6b765e496fe62126db04c5251d0c33e
+            packages: ca-certificates curl libevent-dev pkgconf
             server: /opt/backend/bin/memcached
             datastore: memcache
         part: [no_quorum, safe_quorum, each_safe_quorum, tls and seeds]
