@@ -2,10 +2,10 @@
 > maintained by [@zcalusic](https://github.com/zcalusic). It is not affiliated with or endorsed by
 > Netflix. Upstream is no longer actively maintained, so this fork collects fixes needed to keep
 > Dynomite building and running on current systems (newer GCC and Debian releases, memory leak and
-> crash fixes). Releases are tagged `vX.Y.Z`, starting with `v0.9.0`. A Docker image,
-> [zcalusic/dynomite](https://hub.docker.com/r/zcalusic/dynomite/), is built from
-> [zcalusic/dockerfiles](https://github.com/zcalusic/dockerfiles/tree/master/dynomite). Please
-> report issues for this fork [here](https://github.com/zcalusic/dynomite/issues), not upstream.
+> crash fixes). Releases are tagged `vX.Y.Z`, following [semantic versioning](https://semver.org/)
+> since `v1.0.0`. A Docker image, [zcalusic/dynomite](https://hub.docker.com/r/zcalusic/dynomite/),
+> is built from [zcalusic/dockerfiles](https://github.com/zcalusic/dockerfiles/tree/master/dynomite).
+> Please report issues for this fork [here](https://github.com/zcalusic/dynomite/issues), not upstream.
 
 ![dynomite logo](images/dynomite-logo.png)
 
@@ -31,7 +31,7 @@ Memcached is supported with a smaller command set and fewer guarantees; see **da
 
 ## Workflow
 
-All development happens on the `master` branch, the only branch in this fork. Releases are signed tags named `vX.Y.Z` (`v0.9.0`, `v0.9.1`, ...; before `v0.9.0` they were `v0.6.22-N`), published as [GitHub releases](https://github.com/zcalusic/dynomite/releases); the Docker image is built from the latest release. Every push to `master` is built and tested by [CI](https://github.com/zcalusic/dynomite/actions/workflows/ci.yml).
+All development happens on the `master` branch, the only branch in this fork. Releases are signed tags named `vX.Y.Z`, published as [GitHub releases](https://github.com/zcalusic/dynomite/releases); the Docker image is built from the latest release. Since `v1.0.0` they follow [semantic versioning](https://semver.org/): a new feature bumps the minor version, a fix only the patch, and an incompatible change (configuration, the `/info` output, how a command is handled) the major. Before that they were `v0.9.0` to `v0.9.10`, and `v0.6.22-N` before `v0.9.0`. Every push to `master` is built and tested by [CI](https://github.com/zcalusic/dynomite/actions/workflows/ci.yml).
 
 ## Build
 
