@@ -124,14 +124,14 @@ jobs:
       fail-fast: false
       matrix:
         backend:
-          - name: Valkey 9.2.1
-            url: https://github.com/valkey-io/valkey/archive/refs/tags/9.2.1.tar.gz
-            sha256: fec5d34ac6f5c7f35cddcaae368734d8a789f1af2f7c29853e790f093d848d71
+          - name: Valkey 9.2.2
+            url: https://github.com/valkey-io/valkey/archive/refs/tags/9.2.2.tar.gz
+            sha256: 3f9c5968701a17f16497f77396e2d1ea658c65533a455a0584d7d93fb6c072c8
             packages: ca-certificates curl
             server: /opt/backend/bin/valkey-server
-          - name: Redis 8.12.1
-            url: https://github.com/redis/redis/archive/refs/tags/8.12.1.tar.gz
-            sha256: dd744f4526db575422fe2c36f8444c4c23c5d20ed7ba472be08f2d66d98ada42
+          - name: Redis 8.12.2
+            url: https://github.com/redis/redis/archive/refs/tags/8.12.2.tar.gz
+            sha256: b38d5d37bd6de9310070efa6575af9198b3cbbe89c1f4ebd38661767f0654d55
             packages: ca-certificates curl
             server: /opt/backend/bin/redis-server
           - &memcached
