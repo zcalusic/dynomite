@@ -143,6 +143,7 @@ struct conn *_conn_get(void) {
   conn_set_write_consistency(conn, g_write_consistency);
   conn->type = CONN_UNSPECIFIED;
   conn->tls = NULL;
+  conn->accept_retry = NULL;
 
   return conn;
 }

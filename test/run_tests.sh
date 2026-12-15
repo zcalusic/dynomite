@@ -9,7 +9,8 @@
 # script that sets up its own nodes. Without tests, runs all of them:
 # test/no_quorum_request.yaml, test/safe_quorum_request.yaml,
 # test/each_safe_quorum_request.yaml, then the peer TLS checks in
-# test/tls_test.py and the seed resolution checks in test/seed_test.py.
+# test/tls_test.py, the seed resolution checks in test/seed_test.py and the
+# open file limit checks in test/nofile_test.py.
 #
 # The datastore is Valkey or Redis, or memcached with
 # DYN_TEST_DATASTORE=memcache, which runs the request files only (the test
@@ -42,7 +43,7 @@ if [ "$#" -eq 0 ]; then
     set -- test/no_quorum_request.yaml test/safe_quorum_request.yaml \
         test/each_safe_quorum_request.yaml
     if [ "${DYN_TEST_DATASTORE:-redis}" != memcache ]; then
-        set -- "$@" test/tls_test.py test/seed_test.py
+        set -- "$@" test/tls_test.py test/seed_test.py test/nofile_test.py
     fi
 fi
 

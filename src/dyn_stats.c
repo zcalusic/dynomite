@@ -1199,7 +1199,19 @@ static rstatus_t stats_send_rsp(struct stats *st) {
 
   sd = accept(st->sd, NULL, NULL);
   if (sd < 0) {
-    log_error("accept on m %d failed: %s", st->sd, strerror(errno));
+    // Out of descriptors or memory (see dn_accept_error_per_conn()), the
+    // listener stays readable: without a pause this thread would spin.
+    static struct log_ratelimit accept_log;
+    uint64_t suppressed;
+    int err = errno;
+    bool pause = err != EINTR && !dn_accept_error_per_conn(err);
+    if (log_ratelimit(&accept_log, &suppressed)) {
+      log_error("accept on m %d failed: %s; %" PRIu64 " more since last logged",
+                st->sd, strerror(err), suppressed);
+    }
+    if (pause) {
+      usleep(CONN_ACCEPT_RETRY_MSEC * 1000);
+    }
     return DN_ERROR;
   }
 

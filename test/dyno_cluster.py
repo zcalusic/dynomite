@@ -50,8 +50,11 @@ class DynoSpec(namedtuple('DynoSpec', 'ip dnode_port client_port rack dc token '
         conf['dyn_listen'] = dyn_listen
         conf['listen'] = '{}:{}'.format(self.ip, self.client_port)
 
-        # filter out our own seed string
-        conf['dyn_seeds'] = [s for s in seeds_list if s != self.seed_string]
+        # filter out our own seed string; a node alone has none, and
+        # dynomite doesn't take an empty list
+        seeds = [s for s in seeds_list if s != self.seed_string]
+        if seeds:
+            conf['dyn_seeds'] = seeds
         conf['servers'] = ['{}:{}:0'.format(self.ip, self.data_store_port)]
         conf['stats_listen'] = '{}:{}'.format(self.ip, self.stats_port)
         conf['tokens'] = self.token

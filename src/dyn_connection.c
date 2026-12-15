@@ -24,6 +24,7 @@
 #include "dyn_core.h"
 #include "dyn_dnode_peer.h"
 #include "dyn_server.h"
+#include "dyn_task.h"
 #include "dyn_tls.h"
 #include "event/dyn_event.h"
 
@@ -290,6 +291,60 @@ rstatus_t conn_listen(struct context *ctx, struct conn *p) {
   }
 
   return DN_OK;
+}
+
+static void conn_accept_retry(void *arg) {
+  struct conn *p = arg;
+
+  p->accept_retry = NULL;
+  p->ops->recv(conn_to_ctx(p), p);
+}
+
+/*
+ * accept() on the listener p failed, errno says why. Returns true if the
+ * error concerns only the connection it took off the listen queue: the
+ * caller goes on with the next one. Otherwise (mostly EMFILE or ENFILE: the
+ * open file limit) accepting at once would fail again and again, and keep
+ * the event loop from closing the very connections whose descriptors it
+ * waits for. p stops accepting instead (recv_ready cleared) and tries again
+ * in CONN_ACCEPT_RETRY_MSEC; new connections wait in the listen queue
+ * meanwhile, and its recv handler ignores events until then. Logs at most
+ * one line per LOG_RATELIMIT_MSEC for each kind.
+ */
+bool conn_accept_failed(struct conn *p) {
+  static struct log_ratelimit conn_log, pause_log;
+  uint64_t suppressed;
+  int err = errno;
+
+  ASSERT((p->type == CONN_PROXY) || (p->type == CONN_DNODE_PEER_PROXY));
+
+  if (dn_accept_error_per_conn(err)) {
+    if (log_ratelimit(&conn_log, &suppressed)) {
+      log_warn("accept on %s failed: %s; %" PRIu64 " more since last logged",
+               print_obj(p), strerror(err), suppressed);
+    }
+    return true;
+  }
+
+  p->recv_ready = 0;
+  if (p->accept_retry == NULL) {
+    p->accept_retry =
+        schedule_task_1(conn_accept_retry, p, CONN_ACCEPT_RETRY_MSEC);
+  }
+  if (log_ratelimit(&pause_log, &suppressed)) {
+    log_error("accept on %s failed: %s; not accepting for %d ms, %" PRIu64
+              " more since last logged",
+              print_obj(p), strerror(err), CONN_ACCEPT_RETRY_MSEC, suppressed);
+  }
+  return false;
+}
+
+/* Before closing the listener p: drop a pending accept retry. */
+void conn_accept_cancel(struct conn *p) {
+  if (p->accept_retry != NULL) {
+    cancel_task(p->accept_retry);
+    p->accept_retry = NULL;
+  }
 }
 
 rstatus_t conn_connect(struct context *ctx, struct conn *conn) {

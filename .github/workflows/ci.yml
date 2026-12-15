@@ -141,10 +141,10 @@ jobs:
             packages: ca-certificates curl libevent-dev pkgconf
             server: /opt/backend/bin/memcached
             datastore: memcache
-        part: [no_quorum, safe_quorum, each_safe_quorum, tls and seeds]
+        part: [no_quorum, safe_quorum, each_safe_quorum, scripts]
         exclude:
           - backend: *memcached
-            part: tls and seeds
+            part: scripts
         include: &functional-parts
           - part: no_quorum
             tests: test/no_quorum_request.yaml
@@ -152,8 +152,8 @@ jobs:
             tests: test/safe_quorum_request.yaml
           - part: each_safe_quorum
             tests: test/each_safe_quorum_request.yaml
-          - part: tls and seeds
-            tests: test/tls_test.py test/seed_test.py
+          - part: scripts
+            tests: test/tls_test.py test/seed_test.py test/nofile_test.py
     container: ${{ vars.CI_IMAGE || 'zcalusic/debian-trixie' }}
     env:
       DYN_TEST_DATASTORE: ${{ matrix.backend.datastore || 'redis' }}

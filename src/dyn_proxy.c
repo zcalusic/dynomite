@@ -66,6 +66,8 @@ static void proxy_close(struct context *ctx, struct conn *conn) {
 
   ASSERT(conn->type == CONN_PROXY);
 
+  conn_accept_cancel(conn);
+
   if (conn->sd < 0) {
     conn_unref(conn);
     conn_put(conn);
@@ -149,12 +151,9 @@ static rstatus_t proxy_accept(struct context *ctx, struct conn *p) {
         return DN_OK;
       }
 
-      /*
-       * FIXME: On EMFILE or ENFILE mask out IN event on the proxy; mask
-       * it back in when some existing connection gets closed
-       */
-
-      log_error("accept on %s failed: %s", print_obj(p), strerror(errno));
+      if (conn_accept_failed(p)) {
+        continue;
+      }
       return DN_ERROR;
     }
 
@@ -209,13 +208,15 @@ static rstatus_t proxy_recv(struct context *ctx, struct conn *conn) {
   ASSERT(conn->type == CONN_PROXY);
   ASSERT(conn->recv_active);
 
+  /* accepting again later, see conn_accept_failed() */
+  if (conn->accept_retry != NULL) {
+    return DN_OK;
+  }
+
+  /* until accept() has nothing more; failures are logged where they happen */
   conn->recv_ready = 1;
   do {
-    if (proxy_accept(ctx, conn) != DN_OK) {
-      log_error("%s Failed to accept a connection. Continuing",
-                print_obj(conn));
-      continue;
-    }
+    proxy_accept(ctx, conn);
   } while (conn->recv_ready);
 
   return DN_OK;

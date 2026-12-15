@@ -75,7 +75,7 @@ The functional tests start a local cluster of Dynomite and Valkey nodes and comp
 
 They run `valkey-server`, or `redis-server` when Valkey isn't installed; to test another server, such as a build from source, set `DYN_TEST_SERVER` to its binary.
 
-Then run them from the repository; this builds Dynomite with debug logs first (`-n` skips the build). Each cluster runs plaintext and with mutual TLS between its nodes (certificates are made on the fly with `openssl`), and `test/tls_test.py` checks what the TLS peer port accepts and rejects:
+Then run them from the repository; this builds Dynomite with debug logs first (`-n` skips the build). Each cluster runs plaintext and with mutual TLS between its nodes (certificates are made on the fly with `openssl`), `test/tls_test.py` checks what the TLS peer port accepts and rejects, and `test/nofile_test.py` how a node handles its open file limit:
 
     $ test/run_tests.sh
 
@@ -141,6 +141,8 @@ Dynomite is configured through a YAML 1.1 file (YAML 1.1 is not JSON compatible)
 The keys **client_connections**, **distribution**, **server_connections**, **dyn_port**, **dyn_connections**, **dyn_read_timeout**, **dyn_write_timeout**, **recon_key_file**, **recon_iv_file**, **auto_eject_hosts**, **server_failure_limit**, **preconnect** and **pem_key_file** are still accepted for compatibility, but are ignored. The inter-node port comes from **dyn_listen**. Dynomite always connects to the datastore and to its peers at startup.
 
 The built-in encryption of traffic between nodes was removed: it crashed with RSA keys over 1024 bits, lost writes with `all`, still accepted unencrypted messages, and gave no integrity or forward secrecy. Mutual TLS replaces it, see the next section. **secure_server_option** is still accepted with the value `none` and ignored; any other value is a configuration error, so that a node doesn't quietly run unencrypted when its configuration asks for encryption. All nodes of a cluster that used encryption have to switch to `none` together: a node closes peer connections that send encrypted messages.
+
+Every client and peer connection takes a file descriptor. At startup Dynomite raises its soft open file limit to the hard limit and logs the result, so a lower bound belongs in the hard limit (`ulimit -Hn`, systemd's `LimitNOFILE=`, a container runtime's `--ulimit nofile=`). If the limit is reached anyway, Dynomite goes on serving the connections it has and stops accepting new ones for 500 ms at a time, logging it at most once every 10 seconds; new connections wait in the listen queue (see **backlog**) and are accepted once others close.
 
 See [conf/dynomite.yml](conf/dynomite.yml) for an example; [conf/](conf/) has more, such as [conf/redis_single.yml](conf/redis_single.yml).
 

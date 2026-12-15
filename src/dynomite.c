@@ -205,6 +205,41 @@ static void dn_print_run(struct instance *nci) {
 
 static void dn_print_done(void) { loga("dynomite stopped"); }
 
+/*
+ * Raise the open file limit's soft limit to the hard one. Every client and
+ * peer connection takes a descriptor, and the soft limit many systems and
+ * container runtimes start programs with, 1024, is soon reached; the hard
+ * limit is the one meant to bound a server (Redis and nginx raise theirs
+ * too). An administrator who wants a lower bound sets the hard limit.
+ */
+static void dn_nofile_init(void) {
+  struct rlimit lim;
+  rlim_t old;
+
+  if (getrlimit(RLIMIT_NOFILE, &lim) < 0) {
+    log_warn("getting the open file limit failed: %s", strerror(errno));
+    return;
+  }
+
+  if (lim.rlim_cur == lim.rlim_max) {
+    loga("open file limit %ju", (uintmax_t)lim.rlim_cur);
+    return;
+  }
+
+  old = lim.rlim_cur;
+  lim.rlim_cur = lim.rlim_max;
+  if (setrlimit(RLIMIT_NOFILE, &lim) < 0) {
+    log_warn(
+        "raising the open file limit from %ju to %ju failed, left at "
+        "%ju: %s",
+        (uintmax_t)old, (uintmax_t)lim.rlim_max, (uintmax_t)old,
+        strerror(errno));
+    return;
+  }
+  loga("open file limit raised from %ju to %ju", (uintmax_t)old,
+       (uintmax_t)lim.rlim_max);
+}
+
 static void dn_show_usage(void) {
   log_stderr(
       "Usage: dynomite [-?hVdDt] [-v verbosity level] [-o output file]" CRLF
@@ -532,6 +567,7 @@ static rstatus_t dn_pre_run(struct instance *nci) {
   }
 
   dn_print_run(nci);
+  dn_nofile_init();
 
   return DN_OK;
 }

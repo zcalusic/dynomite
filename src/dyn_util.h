@@ -110,6 +110,7 @@ int dn_set_reuseaddr(int sd);
 #define DN_KEEPALIVE_COUNT 4
 
 int dn_set_keepalive(int sd);
+bool dn_accept_error_per_conn(int err);
 int dn_set_tcpnodelay(int sd);
 int dn_set_linger(int sd, int timeout);
 int dn_set_sndbuf(int sd, int size);

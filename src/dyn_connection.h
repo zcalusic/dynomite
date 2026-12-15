@@ -44,6 +44,8 @@
 #include "dyn_string.h"
 #include "dyn_types.h"
 
+struct task;
+
 /*
  * A peer conn with this many requests queued, to send and sent, refuses new
  * ones: a slow peer, like one in a remote DC, doesn't take up all memory.
@@ -55,6 +57,11 @@
  */
 #define CONN_RECV_PAUSE 20000
 #define CONN_RECV_RESUME 10000
+/*
+ * A listener whose accept() failed for lack of descriptors or memory tries
+ * again after this long (conn_accept_failed()).
+ */
+#define CONN_ACCEPT_RETRY_MSEC 500
 #define MAX_CONN_ALLOWABLE_NON_RECV 5
 #define MAX_CONN_ALLOWABLE_NON_SEND 5
 
@@ -157,6 +164,7 @@ struct conn {
   dict *outstanding_msgs_dict;
   connection_type_t type;
   struct tls_conn *tls; /* peer TLS state, NULL for plaintext (dyn_tls.c) */
+  struct task *accept_retry; /* listener: not accepting until this runs */
 };
 
 static inline rstatus_t conn_cant_handle_response(struct context *ctx, struct conn *conn,
@@ -207,6 +215,8 @@ typedef void (*func_conn_init_t)(struct conn *conn);
 struct conn *conn_get(void *owner, func_conn_init_t func_conn_init);
 void conn_put(struct conn *conn);
 rstatus_t conn_listen(struct context *ctx, struct conn *p);
+bool conn_accept_failed(struct conn *p);
+void conn_accept_cancel(struct conn *p);
 
 /**
  * Open an outgoing socket connection to either another Dynomite node or to a

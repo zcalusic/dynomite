@@ -20,6 +20,7 @@
  * limitations under the License.
  */
 
+#include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
 #include <netdb.h>
@@ -73,6 +74,33 @@ int dn_set_reuseaddr(int sd) {
   len = sizeof(reuse);
 
   return setsockopt(sd, SOL_SOCKET, SO_REUSEADDR, &reuse, len);
+}
+
+/*
+ * Whether accept() failed with err for the one connection it took off the
+ * listen queue (reset by its client, or a network error Linux reports on
+ * it), so that the next accept() can go on. Any other error, above all
+ * running out of descriptors (EMFILE, ENFILE) or memory, stays until
+ * something is freed: retrying it at once only spins.
+ */
+bool dn_accept_error_per_conn(int err) {
+  switch (err) {
+    case ECONNABORTED:
+    case EPROTO:
+    case EPERM: /* a firewall rule refused it (Linux) */
+    case ENETDOWN:
+    case ENETUNREACH:
+    case EHOSTDOWN:
+    case EHOSTUNREACH:
+    case ENOPROTOOPT:
+    case EOPNOTSUPP:
+#ifdef ENONET
+    case ENONET:
+#endif
+      return true;
+    default:
+      return false;
+  }
 }
 
 /* Set an int TCP-level socket option. */
