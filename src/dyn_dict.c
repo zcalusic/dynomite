@@ -507,7 +507,9 @@ void *dictFetchValue(dict *d, const void *key) {
  * fingerprints are different it means that the user of the iterator performed
  * forbidden operations against the dictionary while iterating. */
 long long dictFingerprint(dict *d) {
-  long long integers[6], hash = 0;
+  long long integers[6];
+  /* unsigned: the hash is meant to wrap around, which a signed one mustn't */
+  unsigned long long hash = 0;
   int j;
 
   integers[0] = (long)d->ht[0].table;
@@ -525,7 +527,7 @@ long long dictFingerprint(dict *d) {
    * This way the same set of integers in a different order will (likely) hash
    * to a different number. */
   for (j = 0; j < 6; j++) {
-    hash += integers[j];
+    hash += (unsigned long long)integers[j];
     /* For the hashing step we use Thomas Wang's 64 bit integer hash. */
     hash = (~hash) + (hash << 21);  // hash = (hash << 21) - hash - 1;
     hash = hash ^ (hash >> 24);
@@ -535,7 +537,7 @@ long long dictFingerprint(dict *d) {
     hash = hash ^ (hash >> 28);
     hash = hash + (hash << 31);
   }
-  return hash;
+  return (long long)hash;
 }
 
 dictIterator *dictGetIterator(dict *d) {
