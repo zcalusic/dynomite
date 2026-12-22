@@ -77,6 +77,16 @@
 #if !defined(DYN_CBUF_H)
 #define DYN_CBUF_H
 
+/*
+ * Dynomite: the writer and the reader are different threads. The writer
+ * owns m_putIdx and the reader m_getIdx; each index is published only after
+ * the entry it covers has been written or read, with a release store that
+ * the other side's CBUF_Len() pairs with. The writer must check CBUF_IsFull()
+ * before CBUF_Push(), and the reader CBUF_IsEmpty() before CBUF_Pop():
+ * neither macro checks, and a push to a full buffer overwrites an entry the
+ * reader hasn't taken and makes it read every slot again.
+ */
+
 /**
  *   Initializes the circular buffer for use.
  */
@@ -88,8 +98,9 @@
  *   contained in the circular buffer.
  */
 
-#define CBUF_Len(cbuf) \
-  ((typeof(cbuf.m_putIdx))((cbuf.m_putIdx) - (cbuf.m_getIdx)))
+#define CBUF_Len(cbuf)                                                         \
+  ((typeof(cbuf.m_putIdx))(__atomic_load_n(&cbuf.m_putIdx, __ATOMIC_ACQUIRE) - \
+                           __atomic_load_n(&cbuf.m_getIdx, __ATOMIC_ACQUIRE)))
 
 /**
  *   Appends an element to the end of the circular buffer. The
@@ -97,14 +108,23 @@
  *   member.
  */
 
-#define CBUF_Push(cbuf, elem) \
-  (cbuf.m_entry)[cbuf.m_putIdx++ & ((cbuf##_SIZE) - 1)] = (elem)
+#define CBUF_Push(cbuf, elem)                                              \
+  do {                                                                     \
+    (cbuf.m_entry)[cbuf.m_putIdx & ((cbuf##_SIZE) - 1)] = (elem);          \
+    __atomic_store_n(&cbuf.m_putIdx, cbuf.m_putIdx + 1, __ATOMIC_RELEASE); \
+  } while (0)
 
 /**
  *   Retrieves an element from the beginning of the circular buffer
  */
 
-#define CBUF_Pop(cbuf) (cbuf.m_entry)[cbuf.m_getIdx++ & ((cbuf##_SIZE) - 1)]
+#define CBUF_Pop(cbuf)                                                     \
+  ({                                                                       \
+    typeof((cbuf.m_entry)[0]) cbuf_elem =                                  \
+        (cbuf.m_entry)[cbuf.m_getIdx & ((cbuf##_SIZE) - 1)];               \
+    __atomic_store_n(&cbuf.m_getIdx, cbuf.m_getIdx + 1, __ATOMIC_RELEASE); \
+    cbuf_elem;                                                             \
+  })
 
 /**
  *   Returns a pointer to the last spot that was pushed.
@@ -174,7 +194,7 @@
  *   Determines if the circular buffer is full.
  */
 
-#define CBUF_IsFull(cbuf) (CBUF_Len(cbuf) == (cbuf##_SIZE))
+#define CBUF_IsFull(cbuf) (CBUF_Len(cbuf) >= (cbuf##_SIZE))
 
 /**
  *   Determines if the circular buffer is currently overflowed or underflowed.

@@ -122,15 +122,32 @@ static rstatus_t gossip_process_msgs(void) {
   return DN_OK;
 }
 
+/*
+ * Hand msg to the core thread, which empties the queue every time round its
+ * event loop. One round of gossip can come to more messages than the queue
+ * holds, such as one per node of a long list of seeds: wait for room, since
+ * a message left out would leave the core thread without a peer the gossip
+ * thread has.
+ */
+static void gossip_to_core(struct ring_msg *msg) {
+  while (CBUF_IsFull(C2G_OutQ)) {
+    usleep(1000);
+  }
+  CBUF_Push(C2G_OutQ, msg);
+}
+
 static rstatus_t gossip_msg_to_core(struct server_pool *sp,
                                     struct gossip_node *node, void *cb) {
   struct ring_msg *msg = create_ring_msg();
+  if (msg == NULL) {
+    return DN_ENOMEM;
+  }
   struct gossip_node *rnode = (struct gossip_node *)array_get(&msg->nodes, 0);
   node_copy(node, rnode);
 
   msg->cb = cb;
   msg->sp = sp;
-  CBUF_Push(C2G_OutQ, msg);
+  gossip_to_core(msg);
 
   return DN_OK;
 }
@@ -139,7 +156,7 @@ static rstatus_t gossip_ring_msg_to_core(struct server_pool *sp,
                                          struct ring_msg *msg, void *cb) {
   msg->cb = cb;
   msg->sp = sp;
-  CBUF_Push(C2G_OutQ, msg);
+  gossip_to_core(msg);
 
   return DN_OK;
 }

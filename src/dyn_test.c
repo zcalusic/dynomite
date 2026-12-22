@@ -3097,6 +3097,82 @@ static rstatus_t test_dnode_type(struct conn *conn) {
 }
 
 /*
+ * The queue that takes peers' gossip to the gossip thread holds C2G_InQ_SIZE
+ * messages, and that thread empties it once per gossip interval: gossip
+ * that arrives when it's full must be dropped. It used to be queued anyway,
+ * over the oldest entry, and the count went past the size, so the gossip
+ * thread took every slot more than once and freed the messages twice.
+ */
+static rstatus_t test_gossip_queue(struct conn *conn) {
+  static const char data[] = "$2014$ 1 7 0 1 1 *1 d *11\r\na$b$1,2,3,c";
+  void *owner = conn->owner;
+  bool dyn_mode = conn->dyn_mode;
+  rstatus_t status = DN_OK;
+
+  print_banner("GOSSIP QUEUE");
+  g_data_store = DATA_REDIS;
+  conn->dyn_mode = 1;
+  conn->owner = &ctx->pool; /* a connection from a peer belongs to the pool */
+
+  struct msg *msg = msg_get(conn, true, __FUNCTION__);
+  if (msg == NULL) return DN_ERROR;
+  if (msg_parse_data(ctx, msg, (const uint8_t *)data, sizeof(data) - 1) !=
+          DN_OK ||
+      msg->dmsg == NULL || msg->dmsg->type != GOSSIP_SYN) {
+    log_error("gossip queue: the gossip message doesn't parse");
+    status = DN_ERROR;
+  }
+
+  /* fill it past its size and empty it, more than once: the indexes go on */
+  for (int round = 0; round < 3 && status == DN_OK; round++) {
+    long len, taken = 0;
+
+    for (int i = 0; i < C2G_InQ_SIZE + 144; i++) {
+      dmsg_process(ctx, conn, msg->dmsg);
+    }
+    len = CBUF_Len(C2G_InQ);
+    if (len != C2G_InQ_SIZE) {
+      log_error(
+          "gossip queue: round %d, %d gossip messages leave %ld in a "
+          "queue of %d",
+          round, C2G_InQ_SIZE + 144, len, C2G_InQ_SIZE);
+      /* its entries can't be told apart any more: forget them */
+      CBUF_Init(C2G_InQ);
+      status = DN_ERROR;
+      break;
+    }
+    while (!CBUF_IsEmpty(C2G_InQ)) {
+      struct ring_msg *rmsg = CBUF_Pop(C2G_InQ);
+      struct gossip_node *node = array_get(&rmsg->nodes, 0);
+
+      if (array_n(&rmsg->nodes) != 1 || node->name.len != 1 ||
+          node->name.data[0] != 'c') {
+        log_error("gossip queue: round %d, entry %ld isn't the gossip sent",
+                  round, taken);
+        status = DN_ERROR;
+      }
+      ring_msg_deinit(rmsg);
+      taken++;
+    }
+    if (taken != C2G_InQ_SIZE) {
+      log_error(
+          "gossip queue: round %d, took %ld messages from a queue of "
+          "%d",
+          round, taken, C2G_InQ_SIZE);
+      status = DN_ERROR;
+    }
+  }
+
+  msg_put(msg);
+  conn->owner = owner;
+  conn->dyn_mode = dyn_mode ? 1 : 0;
+  if (status == DN_OK) {
+    loga("gossip queue: full at %d messages, the rest dropped", C2G_InQ_SIZE);
+  }
+  return status;
+}
+
+/*
  * TCP keepalive on a socket as dn_set_keepalive() sets it for peer,
  * datastore and client connections: the timing, not just SO_KEEPALIVE. The
  * timing used to be left to the system (on Linux, the first probe after 2
@@ -3515,6 +3591,12 @@ int main(int argc, char **argv) {
   ret = test_dnode_type(conn);
   if (ret != DN_OK) {
     loga("Error in testing dnode message types!!!");
+    goto err_out;
+  }
+
+  ret = test_gossip_queue(conn);
+  if (ret != DN_OK) {
+    loga("Error in testing the gossip queue!!!");
     goto err_out;
   }
 

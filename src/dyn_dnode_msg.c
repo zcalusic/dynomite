@@ -19,7 +19,7 @@ static struct dmsg_tqh free_dmsgq; /* free msg q */
 static const struct string MAGIC_STR = string("   $2014$ ");
 static const struct string CRLF_STR = string(CRLF);
 
-static rstatus_t dmsg_to_gossip(struct ring_msg *rmsg);
+static rstatus_t dmsg_to_gossip(struct conn *conn, struct ring_msg *rmsg);
 
 static bool dyn_parse_core(struct msg *r) {
   struct dmsg *dmsg;
@@ -695,7 +695,25 @@ rstatus_t dmsg_write_mbuf(struct mbuf *mbuf, uint64_t msg_id, uint8_t type,
   return DN_OK;
 }
 
-static rstatus_t dmsg_to_gossip(struct ring_msg *rmsg) {
+/*
+ * Hand a peer's gossip to the gossip thread, which takes what has queued up
+ * once every gossip interval. Gossip that finds the queue full is dropped: a
+ * node gossips once per interval, so only a flood gets that far.
+ */
+static rstatus_t dmsg_to_gossip(struct conn *conn, struct ring_msg *rmsg) {
+  static struct log_ratelimit rl;
+  uint64_t suppressed;
+
+  if (CBUF_IsFull(C2G_InQ)) {
+    if (log_ratelimit(&rl, &suppressed)) {
+      log_warn(
+          "%s sent gossip with %d waiting for the gossip thread, "
+          "dropped it (%" PRIu64 " more since the last such line)",
+          print_obj(conn), C2G_InQ_SIZE, suppressed);
+    }
+    ring_msg_deinit(rmsg);
+    return DN_ERROR;
+  }
   CBUF_Push(C2G_InQ, rmsg);
 
   return DN_OK;
@@ -842,7 +860,9 @@ static struct ring_msg *dmsg_parse(struct conn *conn, struct dmsg *dmsg) {
   }
 
   // TODOs: should move this outside
-  dmsg_to_gossip(ring_msg);
+  if (dmsg_to_gossip(conn, ring_msg) != DN_OK) {
+    return NULL;
+  }
 
   return ring_msg;
 }
