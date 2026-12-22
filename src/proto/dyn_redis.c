@@ -165,6 +165,25 @@ static bool redis_arg_upto1(struct msg *r) {
   }
   return false;
 }
+
+/*
+ * Return true for CONFIG GET, the only CONFIG subcommand supported. The
+ * subcommand is parsed as the key, and is looked up where the parser recorded
+ * it: a request can arrive in several reads, and the parser's local variables
+ * don't last from one to the next.
+ */
+static bool redis_config_get(struct msg *r) {
+  struct keypos *kpos;
+
+  if (array_n(r->keys) == 0) {
+    /* a subcommand too long to keep */
+    return false;
+  }
+  kpos = array_get(r->keys, 0);
+
+  return kpos->end - kpos->start == 3 && str3icmp(kpos->start, 'g', 'e', 't');
+}
+
 /*
  * Return true for a command or subcommand Dynomite doesn't support, from a
  * client: it is read to its end and answered with Redis's error for unknown
@@ -2410,9 +2429,9 @@ void redis_parse_req(struct msg *r, struct context *ctx) {
 
       case SW_ARG1:
 
-        if (r->type == MSG_REQ_REDIS_CONFIG && !str3icmp(m, 'g', 'e', 't')) {
-          log_error("Redis CONFIG command not supported '%.*s'", (int)(p - m),
-                    m);
+        if (r->type == MSG_REQ_REDIS_CONFIG && !redis_config_get(r)) {
+          log_error("req %" PRIu64 " rejected: only CONFIG GET is supported",
+                    r->id);
           goto error;
         }
 

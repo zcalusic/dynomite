@@ -828,16 +828,38 @@ static void parse_cases_init(void) {
   parse_add(tc, MSG_REQ_MC_INCR, "n", "incr n 1\r\n");
   parse_add(tc, MSG_REQ_MC_DELETE, "k1", "delete k1\r\n");
 
+  /*
+   * CONFIG GET is the only CONFIG subcommand supported; the subcommand is
+   * read as the key. Arriving in more than one piece, split anywhere from
+   * the end of the subcommand to the end of the parameter, it crashed the
+   * parser before the commit that added this case.
+   */
+  tc = parse_case_new("redis config get", DATA_REDIS, false);
+  parse_add_read(tc, MSG_REQ_REDIS_CONFIG, "GET", "CONFIG GET maxmemory");
+  parse_add_read(tc, MSG_REQ_REDIS_CONFIG, "get", "config get *");
+  dn_snprintf(words, sizeof(words), "CONFIG Get %s", big);
+  parse_add_read(tc, MSG_REQ_REDIS_CONFIG, "Get", words);
+  parse_add_wrong_arity(tc, MSG_REQ_REDIS_CONFIG, "SET",
+                        "CONFIG SET maxmemory 100");
+  parse_add_wrong_arity(tc, MSG_REQ_REDIS_CONFIG, "REWRITE", "CONFIG REWRITE");
+  parse_add(tc, MSG_REQ_REDIS_GET, "last", "GET last");
+
   /* each in a stream of its own, after a valid request; the SCRIPT ones were
    * accepted before fd14eb7, the dyno_config ones with a level that isn't
    * one whole, or extra args, before the commit that added them (a bare
-   * SCRIPT is answered for its arity, see below) */
+   * SCRIPT is answered for its arity, see below); the CONFIG ones, when they
+   * arrived in pieces, crashed the parser like CONFIG GET, and the last two
+   * were let through, the subcommand compared by its first three bytes */
   static const char *const rejects[] = {
       "dyno_config:conn_consistency DC_ONEX",
       "dyno_config:conn_consistency DC_ON",
       "dyno_config:conn_consistency bogus",
       "dyno_config:conn_consistency DC_ONE DC_ONE",
       "dyno_config:conn_consistency",
+      "CONFIG SET maxmemory",
+      "CONFIG ge maxmemory",
+      "CONFIG GETX maxmemory",
+      "config getall maxmemory",
   };
   for (size_t i = 0; i < NELEMS(rejects); i++) {
     tc = parse_case_new(rejects[i], DATA_REDIS, false);
