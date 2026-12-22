@@ -1071,6 +1071,22 @@ static void dnode_rsp_forward(struct context *ctx, struct conn *peer_conn,
     req = TAILQ_FIRST(&peer_conn->omsg_q);
     log_debug(LOG_VERB, "dnode_rsp_forward entering req %p rsp %p...", req,
               rsp);
+    if (req == NULL) {
+      // The response's id is past that of every request that waited for
+      // one, and they have all been given up on below: nothing to answer.
+      static struct log_ratelimit rl;
+      uint64_t suppressed;
+
+      if (log_ratelimit(&rl, &suppressed)) {
+        log_warn("%s sent a response with id %" PRIu64
+                 ", past every "
+                 "request that waited for one, dropped it (%" PRIu64
+                 " more since the last such line)",
+                 print_obj(peer_conn), rsp->dmsg->id, suppressed);
+      }
+      rsp_put(rsp);
+      return;
+    }
     c_conn = req->owner;
 
     if (req->request_send_time) {

@@ -30,6 +30,8 @@ REQUEST = dict(cluster_desc=[dict(name='dc1', racks=[['rack1', 1]])],
                          gos_interval=int(GOSSIP_INTERVAL * 1000)))
 SEED_RACK = 'rack2'
 SEED_TOKEN = 2147483648
+DMSG_REQ = 3
+DMSG_RES = 5
 GOSSIP_SYN = 7
 NORMAL = 4
 # the header of a message between nodes: id, type, flags, version, same DC,
@@ -61,9 +63,11 @@ def parse(payload):
 class FakePeer(object):
     """Listens where the node's peers are said to be, its seed and the
     nodes gossiped to it, and keeps the gossip the node sends there: a node
-    gossips to one peer per round, any of them."""
+    gossips to one peer per round, any of them. A request the node sends
+    there is answered with what on_request(id) returns, if that is set."""
     def __init__(self, port):
         self.port = port
+        self.on_request = None
         self.selector = selectors.DefaultSelector()
         self.lock = threading.Lock()
         self.payloads = []
@@ -108,10 +112,10 @@ class FakePeer(object):
                     key.fileobj.close()
                     continue
                 key.data.extend(data)
-                self._take(key.data)
+                self._take(key.fileobj, key.data)
 
-    def _take(self, buf):
-        """Takes the whole messages off buf."""
+    def _take(self, conn, buf):
+        """Takes the whole messages that came on conn off buf."""
         while True:
             m = HEADER.search(buf)
             if m is None:
@@ -123,6 +127,9 @@ class FakePeer(object):
             if int(m.group(2)) == GOSSIP_SYN:
                 with self.lock:
                     self.payloads.append(bytes(buf[m.end():end]))
+            elif int(m.group(2)) == DMSG_REQ and self.on_request is not None:
+                # the request itself follows, and is searched over
+                conn.sendall(self.on_request(int(m.group(1))))
             del buf[:end]
 
     def count(self):
