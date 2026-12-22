@@ -75,6 +75,13 @@ struct dmsg {
 
 TAILQ_HEAD(dmsg_tqh, dmsg);
 
+/*
+ * At least as long as the longest header dmsg_write_mbuf() writes: the magic
+ * string, a 64-bit id, three 8-bit fields, the same-dc flag, "*1 a", a
+ * 32-bit payload length, the spaces between them and CRLF, 63 bytes.
+ */
+#define DMSG_HEADER_MAX_LEN 64
+
 void dyn_parse_req(struct msg *r, struct context *ctx);
 void dyn_parse_rsp(struct msg *r, struct context *ctx);
 

@@ -236,13 +236,38 @@ static uint8_t gossip_failure_detector(struct gossip_node *node) {
   return node->state;
 }
 
+/*
+ * What a node takes in a gossip message besides its names and its token:
+ * the '|' before it, two '$', three ',', a 64-bit timestamp and a state.
+ */
+#define GOSSIP_NODE_OVERHEAD (1 + 2 + 3 + 20 + 3)
+
+/*
+ * Send what this node knows of the ring to a peer, as dmsg_parse() reads it:
+ *
+ *   dc$rack$token,timestamp,state,address|...
+ *
+ * A peer takes gossip from one mbuf, its header included, so that is the
+ * most a message can be. A node that doesn't fit in what is left of it is
+ * left out: nothing limits how long a name from the configuration, the seeds
+ * or another node's gossip is, or how many nodes there are.
+ */
 static rstatus_t gossip_forward_state(struct server_pool *sp) {
-  // assume each record needs maximum 256 bytes
-  struct ring_msg *msg = create_ring_msg_with_data(256 * node_count);
-  uint8_t *data =
-      msg->data;  // dn_zalloc(sizeof(uint8_t) * 256 * node_count);//msg->data;
+  static struct log_ratelimit rl;
+  uint32_t size = (uint32_t)(mbuf_data_size() - DMSG_HEADER_MAX_LEN);
+  struct ring_msg *msg = create_ring_msg_with_data(size);
+  if (msg == NULL) {
+    return DN_ENOMEM;
+  }
+  if (msg->data == NULL) {
+    ring_msg_deinit(msg);
+    return DN_ENOMEM;
+  }
+  uint8_t *data = msg->data;
   uint8_t *pos = data;
-  int i = 0;
+  uint8_t *end = data + size;
+  uint32_t left_out = 0;
+  uint64_t suppressed;
 
   dictIterator *dc_it;
   dictEntry *dc_de;
@@ -262,10 +287,20 @@ static rstatus_t gossip_forward_state(struct server_pool *sp) {
       dictEntry *node_de;
       while ((node_de = dictNext(node_it)) != NULL) {
         struct gossip_node *gnode = dictGetVal(node_de);
+        struct string *token_str = dictGetKey(node_de);
         // log_debug(LOG_VERB, "\tNode name           : '%.*s'",
         // gnode->name.len, gnode->name.data);
 
-        if (i++ > 0) {
+        gnode->state = gossip_failure_detector(gnode);
+
+        size_t need = (size_t)g_dc->name.len + g_rack->name.len +
+                      token_str->len + gnode->name.len + GOSSIP_NODE_OVERHEAD;
+        if (need > (size_t)(end - pos)) {
+          left_out++;
+          continue;
+        }
+
+        if (pos > data) {
           // pipe separator
           *pos = '|';
           pos += 1;
@@ -288,13 +323,8 @@ static rstatus_t gossip_forward_state(struct server_pool *sp) {
         pos += 1;
 
         // write node token
-        struct string *token_str = dictGetKey(node_de);
-        // log_debug(LOG_VERB, "\tToken string          : '%.*s'",
-        // token_str->len, token_str->data);
-        uint32_t k;
-        for (k = 0; k < token_str->len; k++, pos++) {
-          *pos = *(token_str->data + k);
-        }
+        dn_memcpy(pos, token_str->data, token_str->len);
+        pos += token_str->len;
 
         // comma separator
         *pos = ',';
@@ -317,8 +347,6 @@ static rstatus_t gossip_forward_state(struct server_pool *sp) {
         pos += 1;
 
         // write state
-        uint8_t new_state = gossip_failure_detector(gnode);
-        gnode->state = new_state;
         count = 0;
         write_number(pos, gnode->state, &count);
         pos += count;
@@ -328,9 +356,8 @@ static rstatus_t gossip_forward_state(struct server_pool *sp) {
         pos += 1;
 
         // write address
-        for (k = 0; k < gnode->name.len; k++, pos++) {
-          *pos = *(gnode->name.data + k);
-        }
+        dn_memcpy(pos, gnode->name.data, gnode->name.len);
+        pos += gnode->name.len;
       }
       dictReleaseIterator(node_it);
     }
@@ -344,6 +371,13 @@ static rstatus_t gossip_forward_state(struct server_pool *sp) {
             (int)(pos - data), data);
 
   dictReleaseIterator(dc_it);
+
+  if (left_out > 0 && log_ratelimit(&rl, &suppressed)) {
+    log_warn("gossip: %" PRIu32 " of %" PRIu32
+             " nodes don't fit in a message "
+             "of %" PRIu32 " bytes and are left out",
+             left_out, node_count, size);
+  }
 
   return gossip_ring_msg_to_core(sp, msg, dnode_peer_forward_state);
 }

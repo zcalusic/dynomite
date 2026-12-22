@@ -487,6 +487,14 @@ rstatus_t dnode_peer_forward_state(void *rmsg) {
 
   log_debug(LOG_VVERB, "dnode_peer_forward_state: forwarding");
 
+  struct array *peers = &sp->peers;
+  uint32_t nelem = array_n(peers);
+
+  if (nelem < 2) {
+    // no peer to gossip to: the first one is this node
+    return DN_OK;
+  }
+
   // we assume one mbuf is enough for now - will enhance with multiple mbufs
   // later
   struct mbuf *mbuf = mbuf_get();
@@ -495,10 +503,14 @@ rstatus_t dnode_peer_forward_state(void *rmsg) {
     return DN_ENOMEM;
   }
 
+  if (msg->len > mbuf_remaining_space(mbuf)) {
+    // gossip_forward_state() keeps to the size of an mbuf
+    log_warn("gossip of %" PRIu32 " bytes doesn't fit in an mbuf, not sent",
+             msg->len);
+    mbuf_put(mbuf);
+    return DN_ERROR;
+  }
   mbuf_copy(mbuf, msg->data, msg->len);
-
-  struct array *peers = &sp->peers;
-  uint32_t nelem = array_n(peers);
 
   // pick a random peer
   uint32_t ran_index = (uint32_t)rand() % nelem;

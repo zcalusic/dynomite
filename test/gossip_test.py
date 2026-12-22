@@ -3,7 +3,8 @@
 enabled and one seed, which is this test listening on that seed's address,
 so it sees what the node gossips. A node that is joining must announce
 itself; well formed gossip must add its nodes to what the node gossips on;
-gossip that isn't, and a flood of it, must leave it running and gossiping.
+gossip that isn't, a flood of it, and nodes whose names make the node's own
+gossip larger than one message can be, must leave it running and gossiping.
 Most of what this guards against is memory corruption that a plain build
 can survive: the sanitizer build of CI's "Sanitizers" jobs is what catches
 it. test/run_tests.sh runs it after the cluster runs."""
@@ -229,6 +230,34 @@ def check_gossip(spec, peer_ip):
         node.still_gossips(known)
         print("\t-3 floods of 400 messages survived")
 
+def check_long_names(spec, peer_ip):
+    print("Checking gossip of nodes with long names")
+    node = GossipNode(spec, peer_ip)
+    with node:
+        long_one = ('dc1', SEED_RACK, 999)
+        node.send([record(*long_one, 'A' * 2000).encode()])
+        nodes = node.gossiped(lambda nodes: long_one in nodes,
+                              'a node with an address of 2000 bytes')
+        assert nodes[long_one] == 'A' * 2000
+        print("\t-A node with an address of 2000 bytes is gossiped on")
+
+        # more than one message can take: 30 nodes of 1000 bytes each
+        total = 30
+        for first in range(0, total, 10):
+            node.send(['|'.join(
+                record('dc1', SEED_RACK, 5000 + i, chr(ord('a') + i % 26) * 1000)
+                for i in range(first, first + 10)).encode()])
+        time.sleep(2 * GOSSIP_INTERVAL)
+        nodes = node.gossiped(
+            lambda nodes: node.me() in nodes and len(nodes) >= 10,
+            'what fits of 33 nodes')
+        left_out = total + 3 - len(nodes)
+        assert left_out > 0, 'every node fit'
+        wait_for("the node's log line about it",
+                 lambda: "nodes don't fit in a message" in node.log_text(), 5)
+        print("\t-{} of 33 nodes gossiped in one message, {} left out".format(
+            len(nodes), left_out))
+
 def main():
     temp = setup_temp_dir()
     request_file = str(temp / 'gossip_request.yaml')
@@ -240,6 +269,7 @@ def main():
 
     with local.cwd(temp):
         check_gossip(spec, peer_ip)
+        check_long_names(spec, peer_ip)
 
     print("All gossip tests ran fine")
     return 0
