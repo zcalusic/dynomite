@@ -600,9 +600,14 @@ rstatus_t dnode_peer_handshake_announcing(void *rmsg) {
       return DN_ERROR;
     }
 
+    // each message owns its mbuf, and frees it once sent
     struct mbuf *peer_mbuf = mbuf_get();
-	  mbuf_write_mbuf(peer_mbuf, mbuf);
-    dnode_peer_gossip_forward(sp->ctx, conn, mbuf);
+    if (peer_mbuf == NULL) {
+      mbuf_put(mbuf);
+      return DN_ENOMEM;
+    }
+    mbuf_write_mbuf(peer_mbuf, mbuf);
+    dnode_peer_gossip_forward(sp->ctx, conn, peer_mbuf);
     // peer_gossip_forward1(sp->ctx, conn, sp->data_store, &data);
   }
 

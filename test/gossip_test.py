@@ -1,0 +1,248 @@
+#!/usr/bin/env python3
+"""Gossip on the peer port of one node, sent by hand: the node has gossip
+enabled and one seed, which is this test listening on that seed's address,
+so it sees what the node gossips. A node that is joining must announce
+itself; well formed gossip must add its nodes to what the node gossips on;
+gossip that isn't, and a flood of it, must leave it running and gossiping.
+Most of what this guards against is memory corruption that a plain build
+can survive: the sanitizer build of CI's "Sanitizers" jobs is what catches
+it. test/run_tests.sh runs it after the cluster runs."""
+import re
+import socket
+import sys
+import threading
+import time
+
+import requests
+import yaml
+from plumbum import local
+
+from dyno_cluster import DynoCluster
+from dyno_node import DynoNode
+from utils import generate_ips, setup_temp_dir, wait_for
+
+GOSSIP_INTERVAL = 0.3
+REQUEST = dict(cluster_desc=[dict(name='dc1', racks=[['rack1', 1]])],
+               conf=dict(enable_gossip=True,
+                         gos_interval=int(GOSSIP_INTERVAL * 1000)))
+SEED_RACK = 'rack2'
+SEED_TOKEN = 2147483648
+GOSSIP_SYN = 7
+NORMAL = 4
+# the header of a message between nodes: id, type, flags, version, same DC,
+# a data field no longer used, and the length of the payload that follows
+HEADER = re.compile(rb'\$2014\$ (\d+) (\d+) \d+ \d+ \d+ \*\d+ \S+ \*(\d+)\r\n')
+# the default mbuf_size, less the room for the mbuf's own header: a node
+# takes a gossip message, its header included, from one mbuf
+MBUF_DATA_SIZE = 16384 - 56
+
+def record(dc, rack, token, address, ts=None, state=NORMAL):
+    """A node as gossip has it."""
+    if ts is None:
+        ts = int(time.time())
+    return '{}${}${},{},{},{}'.format(dc, rack, token, ts, state, address)
+
+def parse(payload):
+    """The nodes of a gossip payload as {(dc, rack, token): address}; fails
+    if it isn't whole nodes with every field."""
+    nodes = {}
+    for rec in payload.decode('latin-1').split('|'):
+        assert rec.count(',') >= 3 and rec.count('$') >= 2, payload[:200]
+        host_id, ts, state, address = rec.rsplit(',', 3)
+        dc, rack, token = host_id.rsplit('$', 2)
+        assert dc and rack and address, rec
+        assert int(ts) >= 0 and 0 <= int(state) <= 12, rec
+        nodes[(dc, rack, int(token))] = address
+    return nodes
+
+class FakePeer(object):
+    """Listens where the node's seed is said to be, and keeps the gossip the
+    node sends there."""
+    def __init__(self, ip, port):
+        self.sock = socket.create_server((ip, port))
+        self.lock = threading.Lock()
+        self.payloads = []
+        threading.Thread(target=self._accept, daemon=True).start()
+
+    def close(self):
+        # wakes the accept(), which would keep the address in use
+        self.sock.shutdown(socket.SHUT_RDWR)
+        self.sock.close()
+
+    def _accept(self):
+        while True:
+            try:
+                conn, _ = self.sock.accept()
+            except OSError:
+                return
+            threading.Thread(target=self._read, args=(conn,),
+                             daemon=True).start()
+
+    def _read(self, conn):
+        buf = b''
+        with conn:
+            while True:
+                try:
+                    data = conn.recv(65536)
+                except OSError:
+                    return
+                if not data:
+                    return
+                buf = self._take(buf + data)
+
+    def _take(self, buf):
+        """Takes the whole messages off buf, and returns the rest."""
+        while True:
+            m = HEADER.search(buf)
+            if m is None:
+                return buf
+            end = m.end() + int(m.group(3))
+            if len(buf) < end:
+                return buf[m.start():]
+            if int(m.group(2)) == GOSSIP_SYN:
+                with self.lock:
+                    self.payloads.append(buf[m.end():end])
+            buf = buf[end:]
+
+    def count(self):
+        with self.lock:
+            return len(self.payloads)
+
+    def since(self, n):
+        """The gossip payloads received after the first n."""
+        with self.lock:
+            return self.payloads[n:]
+
+class GossipNode(DynoNode):
+    """A DynoNode with gossip enabled, whose one seed is a FakePeer."""
+    def __init__(self, spec, peer_ip):
+        seed = '{}:{}:{}:{}:{}'.format(peer_ip, spec.dnode_port, SEED_RACK,
+                                       spec.dc, SEED_TOKEN)
+        super(GossipNode, self).__init__(spec, [seed])
+        self.peer = None
+        self.peer_ip = peer_ip
+
+    def launch(self):
+        self.peer = FakePeer(self.peer_ip, self.spec.dnode_port)
+        super(GossipNode, self).launch()
+        try:
+            wait_for('the datastore of ' + self.ip, self.ping_ok, 15)
+            # until then it announces itself to its seeds, again and again
+            for _ in range(3):
+                nodes = self.gossiped(lambda nodes: True, 'that it is joining')
+                assert set(nodes) == {self.me()}, set(nodes)
+            # a node with gossip enabled waits to be told the ring's state
+            r = requests.get('http://{}:{}/state/normal'.format(
+                self.ip, self.spec.stats_port), timeout=2)
+            assert r.status_code == 200, r.status_code
+            self.gossiped(
+                lambda nodes: self.me() in nodes and self.seed() in nodes,
+                'its own gossip')
+        except BaseException:
+            self.teardown()
+            raise
+
+    def teardown(self):
+        super(GossipNode, self).teardown()
+        self.peer.close()
+
+    def me(self):
+        return (self.spec.dc, self.spec.rack, self.spec.token)
+
+    def seed(self):
+        return (self.spec.dc, SEED_RACK, SEED_TOKEN)
+
+    def alive(self):
+        return self.proc_future.proc.poll() is None
+
+    def log_text(self):
+        with open(self.logfile, 'rb') as fh:
+            return fh.read().decode('utf-8', 'replace')
+
+    def send(self, payloads):
+        """Sends gossip messages to the node's peer port, in one write."""
+        data = b''.join(b'$2014$ %d %d 0 1 1 *1 d *%d\r\n%s' %
+                        (i + 1, GOSSIP_SYN, len(p), p)
+                        for i, p in enumerate(payloads))
+        with socket.create_connection((self.ip, self.spec.dnode_port),
+                                      timeout=5) as s:
+            s.sendall(data)
+            # the node reads it all before the connection goes
+            time.sleep(0.2)
+
+    def gossiped(self, cond, what, timeout=15):
+        """Waits for gossip from the node, sent from now on, whose nodes
+        satisfy cond, and returns them. Every message in between must be
+        well formed and fit in one mbuf of the peer that takes it."""
+        start = self.peer.count()
+        found = []
+        def check():
+            assert self.alive(), 'dynomite is gone (exit status {}), ' \
+                'waiting for {}'.format(self.proc_future.proc.poll(), what)
+            for payload in self.peer.since(start):
+                # room for the longest header a node writes
+                assert len(payload) <= MBUF_DATA_SIZE - 64, len(payload)
+                nodes = parse(payload)
+                if cond(nodes):
+                    found.append(nodes)
+                    return True
+            return False
+        wait_for('the node to gossip ' + what, check, timeout)
+        return found[0]
+
+    def still_gossips(self, known):
+        """Waits out two rounds of gossip, then for one more, which must
+        have exactly the nodes in known."""
+        time.sleep(2 * GOSSIP_INTERVAL)
+        nodes = self.gossiped(lambda nodes: True, 'again')
+        assert set(nodes) == known, set(nodes) ^ known
+
+def check_gossip(spec, peer_ip):
+    print("Checking gossip sent to a node")
+    node = GossipNode(spec, peer_ip)
+    with node:
+        known = {node.me(), node.seed()}
+        added = ('dc1', SEED_RACK, 12345)
+        node.send([record(*added, '127.0.3.1').encode()])
+        nodes = node.gossiped(lambda nodes: added in nodes, 'the node added')
+        assert nodes[added] == '127.0.3.1', nodes[added]
+        known.add(added)
+        assert set(nodes) == known, set(nodes) ^ known
+        print("\t-A gossiped node is gossiped on")
+
+        good = record('dc1', SEED_RACK, 777, '127.0.3.2')
+        bad = ['', 'AAAA', 'hello', ',,,', 'dc1$rack2$1,2,3',
+               'dc1$rack2$x,2,4,127.0.3.3', 'dc1$rack2$778,2,13,127.0.3.3',
+               'dc1$rack2$778,2,4,', good + '|', good + '|AAAA']
+        for payload in bad:
+            node.send([payload.encode()])
+        node.still_gossips(known)
+        dropped = node.log_text().count("sent gossip that can't be parsed")
+        assert dropped >= 1, 'no log line about it'
+        print("\t-{} payloads that aren't well formed dropped".format(
+            len(bad)))
+
+        # far more than the gossip thread's queue holds, within one round
+        again = record(*added, '127.0.3.1').encode()
+        for _ in range(3):
+            node.send([again] * 400)
+        node.still_gossips(known)
+        print("\t-3 floods of 400 messages survived")
+
+def main():
+    temp = setup_temp_dir()
+    request_file = str(temp / 'gossip_request.yaml')
+    with open(request_file, 'w') as fh:
+        yaml.dump(REQUEST, fh)
+    ips = generate_ips()
+    spec, = DynoCluster(request_file, ips).specs
+    peer_ip = next(ips)
+
+    with local.cwd(temp):
+        check_gossip(spec, peer_ip)
+
+    print("All gossip tests ran fine")
+    return 0
+
+if __name__ == '__main__':
+    sys.exit(main())

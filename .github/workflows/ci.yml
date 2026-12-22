@@ -153,7 +153,7 @@ jobs:
           - part: each_safe_quorum
             tests: test/each_safe_quorum_request.yaml
           - part: scripts
-            tests: test/tls_test.py test/seed_test.py test/nofile_test.py
+            tests: test/tls_test.py test/seed_test.py test/nofile_test.py test/gossip_test.py
     container: ${{ vars.CI_IMAGE || 'zcalusic/debian-trixie' }}
     env:
       DYN_TEST_DATASTORE: ${{ matrix.backend.datastore || 'redis' }}
