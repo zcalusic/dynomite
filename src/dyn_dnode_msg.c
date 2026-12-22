@@ -433,7 +433,6 @@ static void data_store_parse_req(struct msg *r, struct context *ctx) {
 }
 
 void dyn_parse_req(struct msg *r, struct context *ctx) {
-  bool done_parsing = false;
   struct mbuf *b = STAILQ_LAST(&r->mhdr, mbuf, next);
 
   if (dyn_parse_core(r)) {
@@ -452,16 +451,32 @@ void dyn_parse_req(struct msg *r, struct context *ctx) {
     }
 
     if (dmsg->type == GOSSIP_SYN) {
-      // TODOs: need to address multi-buffer msg later
+      /*
+       * The payload is taken from one mbuf, the one its header ends in
+       * (TODO: payloads of more than one mbuf). The length is the sender's
+       * word: don't go by it past the data that has arrived.
+       */
+      if (dmsg->plen > (size_t)(b->end - b->pos)) {
+        log_warn("%s sent gossip of %" PRIu32
+                 " bytes, more than fits in an "
+                 "mbuf, closing it",
+                 print_obj(conn), dmsg->plen);
+        r->result = MSG_PARSE_ERROR;
+        errno = EINVAL;
+        return;
+      }
+      if (dmsg->plen > (size_t)(b->last - b->pos)) {
+        /* the rest is still to come, into this mbuf */
+        r->result = MSG_PARSE_AGAIN;
+        return;
+      }
       dmsg->payload = b->pos;
 
       b->pos = b->pos + dmsg->plen;
       r->pos = b->pos;
-
-      done_parsing = true;
+      r->result = MSG_PARSE_OK;
+      return;
     }
-
-    if (done_parsing) return;
 
     return data_store_parse_req(r, ctx);
   }
@@ -686,93 +701,116 @@ static rstatus_t dmsg_to_gossip(struct ring_msg *rmsg) {
   return DN_OK;
 }
 
-static void dmsg_parse_host_id(uint8_t *start, uint32_t len, struct string *dc,
-                               struct string *rack, struct dyn_token *token) {
-  uint8_t *p, *q;
-  uint8_t *dc_p, *rack_p, *token_p;
-  uint32_t k, delimlen, dc_len, rack_len, token_len;
-  char delim[] = "$$";
-  delimlen = 2;
-
-  /* parse "dc$rack$token : don't support vnode for now */
-  p = start + len - 1;
-  dc_p = NULL;
-  rack_p = NULL;
-  token_p = NULL;
-
-  dc_len = rack_len = token_len = 0;
-
-  for (k = 0; k < sizeof(delim) - 1; k++) {
-    q = dn_strrchr(p, start, delim[k]);
-
-    switch (k) {
-      case 0:
-        // no support for vnode at this time
-        token_p = q + 1;
-        token_len = (uint32_t)(p - token_p + 1);
-        parse_dyn_token(token_p, token_len, token);
-        break;
-      case 1:
-        rack_p = q + 1;
-        rack_len = (uint32_t)(p - rack_p + 1);
-
-        string_copy(rack, rack_p, rack_len);
-        break;
-
-      default:
-        NOT_REACHED();
+/*
+ * The last c in [start, end), or NULL if there is none.
+ */
+static uint8_t *dmsg_rfind(uint8_t *start, uint8_t *end, uint8_t c) {
+  while (end > start) {
+    if (*--end == c) {
+      return end;
     }
-    p = q - 1;
   }
 
-  if (k != delimlen) {
-    loga("Error: this should not happen");
-    return;  // DN_ERROR;
-  }
-
-  dc_p = start;
-  dc_len = len - (token_len + rack_len + 2);
-  string_copy(dc, dc_p, dc_len);
+  return NULL;
 }
 
-static struct ring_msg *dmsg_parse(struct dmsg *dmsg) {
-  // rstatus_t status;
-  uint8_t *p, *q, *start, *end, *pipe_p;
-  uint8_t *host_id, *host_addr, *ts, *node_state;
-  uint32_t k, delimlen, host_id_len, host_addr_len, ts_len, node_state_len;
-  char delim[] = ",,,";
-  delimlen = 3;
+/*
+ * Read all of [p, end) as a decimal number of at most max.
+ */
+static bool dmsg_parse_num(const uint8_t *p, const uint8_t *end, uint64_t max,
+                           uint64_t *num) {
+  uint64_t n = 0;
 
-  /* parse
-   * "host_id1,generation_ts1,host_state1,host_broadcast_address1|host_id2,generation_ts2,host_state2,host_broadcast_address2"
-   */
-  /* host_id = dc-rack-token */
-  // p = dmsg->data + dmsg->mlen - 1;
-  // p = dmsg->owner->pos + dmsg->owner->mlen - 1;
-  p = dmsg->payload + dmsg->plen - 1;
-  end = p;
+  if (p == end) {
+    return false;
+  }
+  for (; p < end; p++) {
+    uint64_t digit;
 
-  // start = dmsg->data;
-  // start = dmsg->owner->pos;
-  start = dmsg->payload;
+    if (!isdigit(*p)) {
+      return false;
+    }
+    digit = (uint64_t)(*p - '0');
+    if (digit > max || n > (max - digit) / 10) {
+      return false;
+    }
+    n = n * 10 + digit;
+  }
+  *num = n;
 
-  host_id = NULL;
-  host_addr = NULL;
-  ts = NULL;
-  node_state = NULL;
+  return true;
+}
 
-  host_id_len = 0;
-  host_addr_len = 0;
-  ts_len = 0;
-  node_state_len = 0;
-  pipe_p = start;
-  uint32_t count = 0;
+/*
+ * Parse one node of a gossip message, [start, end), into rnode:
+ *
+ *   dc$rack$token,timestamp,state,address
+ *
+ * with one token (no vnodes). The fields are found from the right, so only
+ * the datacenter's name could hold a separator. Every one must be there, and
+ * the token, timestamp and state must be numbers in range: this comes from
+ * the network, from whoever can reach the peer port.
+ */
+static bool dmsg_parse_node(uint8_t *start, uint8_t *end,
+                            struct gossip_node *rnode) {
+  uint8_t *addr, *state, *ts, *token, *rack; /* the separator before each */
+  uint64_t num;
 
-  do {
-    q = dn_strrchr(p, start, '|');
-    count++;
-    p = q - 1;
-  } while (q != NULL);
+  if ((addr = dmsg_rfind(start, end, ',')) == NULL ||
+      (state = dmsg_rfind(start, addr, ',')) == NULL ||
+      (ts = dmsg_rfind(start, state, ',')) == NULL ||
+      (token = dmsg_rfind(start, ts, '$')) == NULL ||
+      (rack = dmsg_rfind(start, token, '$')) == NULL) {
+    return false;
+  }
+  if (rack == start || token == rack + 1 || end == addr + 1) {
+    /* no datacenter, rack or address */
+    return false;
+  }
+
+  if (parse_dyn_token(token + 1, (uint32_t)(ts - token - 1), &rnode->token) !=
+      DN_OK) {
+    return false;
+  }
+  if (!dmsg_parse_num(ts + 1, state, UINT64_MAX, &rnode->ts)) {
+    return false;
+  }
+  if (!dmsg_parse_num(state + 1, addr, UNKNOWN, &num)) {
+    return false;
+  }
+  rnode->state = (uint8_t)num;
+
+  return string_copy(&rnode->dc, start, (uint32_t)(rack - start)) == DN_OK &&
+         string_copy(&rnode->rack, rack + 1, (uint32_t)(token - rack - 1)) ==
+             DN_OK &&
+         string_copy(&rnode->name, addr + 1, (uint32_t)(end - addr - 1)) ==
+             DN_OK &&
+         string_copy(&rnode->pname, addr + 1, (uint32_t)(end - addr - 1)) ==
+             DN_OK; /* need to add port */
+}
+
+/*
+ * Parse the payload of a GOSSIP_SYN, the sender's view of the ring, and
+ * hand it to the gossip thread:
+ *
+ *   node1|node2|...
+ *
+ * each as dmsg_parse_node() reads it; the last one comes first in the ring
+ * message. A payload that isn't all of that is dropped whole.
+ */
+static struct ring_msg *dmsg_parse(struct conn *conn, struct dmsg *dmsg) {
+  static struct log_ratelimit rl;
+  struct server_pool *sp = (struct server_pool *)dmsg->owner->owner->owner;
+  uint8_t *start = dmsg->payload;
+  uint8_t *end = start + dmsg->plen;
+  uint32_t count = 1;
+  uint64_t suppressed;
+
+  for (uint8_t *p = start; p < end; p++) {
+    if (*p == '|') {
+      count++;
+    }
+  }
 
   struct ring_msg *ring_msg = create_ring_msg_with_size(count, true);
   if (ring_msg == NULL) {
@@ -781,82 +819,27 @@ static struct ring_msg *dmsg_parse(struct dmsg *dmsg) {
     return NULL;
   }
 
-  struct server_pool *sp = (struct server_pool *)dmsg->owner->owner->owner;
   ring_msg->sp = sp;
-
   ring_msg->cb = gossip_msg_peer_update;
 
-  count = 0;
-  // p = dmsg->data + dmsg->mlen - 1;
-  p = dmsg->payload + dmsg->plen - 1;
+  for (uint32_t i = 0; i < count; i++) {
+    struct gossip_node *rnode = array_get(&ring_msg->nodes, i);
+    uint8_t *bar = dmsg_rfind(start, end, '|');
 
-  do {
-    for (k = 0; k < sizeof(delim) - 1; k++) {
-      q = dn_strrchr(p, start, delim[k]);
-
-      switch (k) {
-        case 0:
-          host_addr = q + 1;
-          host_addr_len = (uint32_t)(p - host_addr + 1);
-          break;
-        case 1:
-          node_state = q + 1;
-          node_state_len = (uint32_t)(p - node_state + 1);
-
-          break;
-        case 2:
-          ts = q + 1;
-          ts_len = (uint32_t)(p - ts + 1);
-
-          break;
-
-        default:
-          NOT_REACHED();
+    if (!dmsg_parse_node(bar == NULL ? start : bar + 1, end, rnode)) {
+      if (log_ratelimit(&rl, &suppressed)) {
+        log_warn("%s sent gossip that can't be parsed, dropped it (%" PRIu64
+                 " more since the last such line)",
+                 print_obj(conn), suppressed);
       }
-      p = q - 1;
+      ring_msg_deinit(ring_msg);
+      return NULL;
     }
-
-    if (k != delimlen) {
-      loga("Error: this is insanely bad");
-      return NULL;  // DN_ERROR;
-    }
-
-    pipe_p = dn_strrchr(p, start, '|');
-
-    if (pipe_p == NULL) {
-      pipe_p = start;
-    } else {
-      pipe_p = pipe_p + 1;
-      p = pipe_p - 2;
-    }
-
-    // host_id = dmsg->data;
-    // host_id_len = dmsg->mlen - (host_addr_len + node_state_len + ts_len + 3);
-    host_id = pipe_p;
-    host_id_len = (uint32_t)(end - pipe_p + 1) -
-                  (host_addr_len + node_state_len + ts_len + 3);
-
-    end = p;
-
-    struct gossip_node *rnode =
-        (struct gossip_node *)array_get(&ring_msg->nodes, count);
-    dmsg_parse_host_id(host_id, host_id_len, &rnode->dc, &rnode->rack,
-                       &rnode->token);
-
-    string_copy(&rnode->name, host_addr, host_addr_len);
-    string_copy(&rnode->pname, host_addr, host_addr_len);  // need to add port
-
     rnode->port = sp->dnode_proxy_endpoint.port;
     rnode->is_local = false;
 
-    ts[ts_len] = '\0';
-    rnode->ts = (uint64_t)atol((char *)ts);
-
-    node_state[node_state_len] = '\0';
-    rnode->state = (uint8_t)atoi((char *)node_state);
-
-    count++;
-  } while (pipe_p != start);
+    end = bar;
+  }
 
   // TODOs: should move this outside
   dmsg_to_gossip(ring_msg);
@@ -878,7 +861,7 @@ bool dmsg_process(struct context *ctx, struct conn *conn, struct dmsg *dmsg) {
       dmsg_dump(dmsg);
       // TODOs: fix this to reply the 1st time sender
       // dnode_rsp_gos_syn(ctx, conn, dmsg->owner);
-      dmsg_parse(dmsg);
+      dmsg_parse(conn, dmsg);
       return true;
 
     case CRYPTO_HANDSHAKE:

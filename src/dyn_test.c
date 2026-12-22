@@ -234,6 +234,9 @@ struct parse_req {
   bool too_long;    /* a key was skipped as too long (keys has the others) */
   bool wrong_arity; /* a command came with the wrong number of args */
   char rw;          /* 'r' a read, 'w' a write, 0 not checked */
+  /* for a peer's gossip: the nodes it hands to the gossip thread, as
+   * parse_take_gossip() renders them, "" if it's dropped; else NULL */
+  const char *gossip;
 };
 
 #define PARSE_DATA_MAX 81920
@@ -291,18 +294,25 @@ static void parse_append(struct parse_case *tc, const char *words, bool raw) {
   tc->len += (size_t)n;
 }
 
-/* Append a request the parser should accept, with its type and keys. */
-static void parse_add_req(struct parse_case *tc, msg_type_t type,
-                          const char *keys, const char *words, bool raw) {
-  ASSERT(tc->nreqs < PARSE_REQS_MAX && !tc->reject);
-  parse_append(tc, words, raw);
+/* Expect the message just appended to parse, with its type and keys. */
+static void parse_expect(struct parse_case *tc, msg_type_t type,
+                         const char *keys) {
   tc->reqs[tc->nreqs].type = type;
   dn_snprintf(tc->reqs[tc->nreqs].keys, sizeof(tc->reqs[0].keys), "%s", keys);
   tc->reqs[tc->nreqs].args = NULL;
   tc->reqs[tc->nreqs].too_long = false;
   tc->reqs[tc->nreqs].wrong_arity = false;
   tc->reqs[tc->nreqs].rw = 0;
+  tc->reqs[tc->nreqs].gossip = NULL;
   tc->nreqs++;
+}
+
+/* Append a request the parser should accept, with its type and keys. */
+static void parse_add_req(struct parse_case *tc, msg_type_t type,
+                          const char *keys, const char *words, bool raw) {
+  ASSERT(tc->nreqs < PARSE_REQS_MAX && !tc->reject);
+  parse_append(tc, words, raw);
+  parse_expect(tc, type, keys);
 }
 
 static void parse_add(struct parse_case *tc, msg_type_t type, const char *keys,
@@ -364,6 +374,44 @@ static void parse_add_rsp(struct parse_case *tc, msg_type_t type,
 /* End the stream with a message the parser must reject. */
 static void parse_reject(struct parse_case *tc, const char *words) {
   parse_append(tc, words, false);
+  tc->reject = true;
+}
+
+/*
+ * Append a peer's gossip message whose header gives plen as the length of
+ * its payload.
+ */
+static void parse_append_gossip(struct parse_case *tc, size_t plen,
+                                const char *payload) {
+  size_t room = PARSE_DATA_MAX - tc->len;
+  int n;
+
+  ASSERT(tc->dyn_mode);
+  n = snprintf(tc->data + tc->len, room, "$2014$ %zu %d 0 1 1 *1 d *%zu\r\n%s",
+               tc->nreqs + 1, GOSSIP_SYN, plen, payload);
+  ASSERT(n > 0 && (size_t)n < room);
+  tc->len += (size_t)n;
+}
+
+/*
+ * Append a peer's gossip message the parser should accept, with the nodes it
+ * should hand to the gossip thread, or "" if it should be dropped.
+ */
+static void parse_add_gossip(struct parse_case *tc, const char *want,
+                             const char *payload) {
+  ASSERT(tc->nreqs < PARSE_REQS_MAX && !tc->reject);
+  parse_append_gossip(tc, strlen(payload), payload);
+  parse_expect(tc, MSG_UNKNOWN, "");
+  tc->reqs[tc->nreqs - 1].gossip = want;
+}
+
+/*
+ * End the stream with a gossip message the parser must reject, for the
+ * payload length in its header.
+ */
+static void parse_reject_gossip(struct parse_case *tc, size_t plen,
+                                const char *payload) {
+  parse_append_gossip(tc, plen, payload);
   tc->reject = true;
 }
 
@@ -462,6 +510,71 @@ static rstatus_t parse_check_args(const struct parse_case *tc, size_t chunk,
   return DN_OK;
 }
 
+/*
+ * Render the nodes handed to the gossip thread, each as it is on the wire,
+ * "dc$rack$token,timestamp,state,address", in the order they have there, and
+ * take them off its queue.
+ */
+static void parse_take_gossip(char *out, size_t size) {
+  size_t len = 0;
+
+  out[0] = '\0';
+  while (!CBUF_IsEmpty(C2G_InQ)) {
+    struct ring_msg *rmsg = CBUF_Pop(C2G_InQ);
+
+    for (uint32_t k = 0; k < array_n(&rmsg->nodes) && len < size; k++) {
+      struct gossip_node *node = array_get(&rmsg->nodes, k);
+
+      len += (size_t)dn_snprintf(
+          out + len, size - len,
+          "%s%.*s$%.*s$%" PRIu32 ",%" PRIu64 ",%d,%.*s%s", len == 0 ? "" : "|",
+          (int)node->dc.len, node->dc.data, (int)node->rack.len,
+          node->rack.data, node->token.mag[0], node->ts, node->state,
+          (int)node->name.len, node->name.data,
+          string_compare(&node->name, &node->pname) == 0 && !node->is_local
+              ? ""
+              : "(pname or is_local wrong)");
+    }
+    ring_msg_deinit(rmsg);
+  }
+}
+
+/* Process a peer's gossip message and check what the gossip thread gets. */
+static rstatus_t parse_check_gossip(const struct parse_case *tc, size_t chunk,
+                                    size_t i, struct msg *msg) {
+  struct conn *conn = msg->owner;
+  void *owner = conn->owner;
+  char nodes[1024];
+  bool taken;
+
+  if (msg->dmsg == NULL || msg->dmsg->type != GOSSIP_SYN) {
+    log_error("%s (mbuf %zu, chunk %zu%s): request %zu isn't gossip", tc->name,
+              mbuf_data_size(), chunk, parse_mode(), i + 1);
+    return DN_ERROR;
+  }
+  /* a connection from a peer belongs to the pool */
+  conn->owner = &ctx->pool;
+  taken = dmsg_process(ctx, conn, msg->dmsg);
+  conn->owner = owner;
+  if (!taken) {
+    log_error(
+        "%s (mbuf %zu, chunk %zu%s): request %zu, gossip, is left for "
+        "the datastore",
+        tc->name, mbuf_data_size(), chunk, parse_mode(), i + 1);
+    return DN_ERROR;
+  }
+  parse_take_gossip(nodes, sizeof(nodes));
+  if (strcmp(nodes, tc->reqs[i].gossip) != 0) {
+    log_error(
+        "%s (mbuf %zu, chunk %zu%s): request %zu gossips [%s], want "
+        "[%s]",
+        tc->name, mbuf_data_size(), chunk, parse_mode(), i + 1, nodes,
+        tc->reqs[i].gossip);
+    return DN_ERROR;
+  }
+  return DN_OK;
+}
+
 /* Compare a parsed message with the one expected. */
 static rstatus_t parse_check(const struct parse_case *tc, size_t chunk,
                              size_t i, struct msg *msg) {
@@ -521,6 +634,9 @@ static rstatus_t parse_check(const struct parse_case *tc, size_t chunk,
               msg->is_read ? "read" : "write",
               tc->reqs[i].rw == 'r' ? "read" : "write");
     return DN_ERROR;
+  }
+  if (tc->reqs[i].gossip != NULL) {
+    return parse_check_gossip(tc, chunk, i, msg);
   }
   if ((g_read_repairs_enabled || tc->args_always) && !tc->response &&
       tc->data_store == DATA_REDIS) {
@@ -817,6 +933,64 @@ static void parse_cases_init(void) {
   dn_snprintf(words, sizeof(words), "set foo2 %s", big);
   parse_add(tc, MSG_REQ_REDIS_SET, "foo2", words);
   parse_add(tc, MSG_REQ_REDIS_SET, "foo3", "set foo3 bar3");
+
+  /*
+   * Gossip from a peer, between its requests: a node's view of the ring, one
+   * node or more, the last one first for the gossip thread. A payload that
+   * isn't whole nodes, each with every field and its numbers in range, is
+   * dropped, and the requests after it are read as usual. Before the commit
+   * that added this case, a payload without the separators crashed the
+   * parser, other bad ones were taken for nodes, and gossip that arrived in
+   * more than one read was lost along with what followed it.
+   */
+  tc = parse_case_new("dnode gossip", DATA_REDIS, true);
+  parse_add(tc, MSG_REQ_REDIS_SET, "foo1", "set foo1 bar1");
+  parse_add_gossip(tc, "dc1$rack1$1383429731,1700000000,4,127.0.0.2",
+                   "dc1$rack1$1383429731,1700000000,4,127.0.0.2");
+  parse_add_gossip(tc,
+                   "dc-2$r1$4294967295,18446744073709551615,12,n3.example|"
+                   "dc1$r2$200,2,8,10.0.0.2|dc1$r1$0,1,0,10.0.0.1",
+                   "dc1$r1$0,1,0,10.0.0.1|dc1$r2$200,2,8,10.0.0.2|"
+                   "dc-2$r1$4294967295,18446744073709551615,12,n3.example");
+  /* a datacenter's name is what's left of the rack's, whatever is in it */
+  parse_add_gossip(tc, "a,b$c$r$1,2,3,h", "a,b$c$r$1,2,3,h");
+  parse_add(tc, MSG_REQ_REDIS_SET, "foo2", "set foo2 bar2");
+  static const char *const bad_gossip[] = {
+      "",
+      "AAAA",
+      "hello",
+      ",,,",
+      "$$,,,",
+      "dc$rack$1,2,3",                         /* a field short */
+      "dc$1,2,3,addr",                         /* no rack */
+      "$rack$1,2,3,addr",                      /* no datacenter name */
+      "dc$$1,2,3,addr",                        /* no rack name */
+      "dc$rack$,2,3,addr",                     /* no token */
+      "dc$rack$x,2,3,addr",                    /* token not a number */
+      "dc$rack$4294967296,2,3,addr",           /* token out of range */
+      "dc$rack$1,,3,addr",                     /* no timestamp */
+      "dc$rack$1,-2,3,addr",                   /* timestamp not a number */
+      "dc$rack$1,18446744073709551616,3,addr", /* timestamp out of range */
+      "dc$rack$1,2,,addr",                     /* no state */
+      "dc$rack$1,2,13,addr",                   /* state out of range */
+      "dc$rack$1,2,3,",                        /* no address */
+      "a$b$1,2,3,c|",                          /* an empty node */
+      "|a$b$1,2,3,c",
+      "a$b$1,2,3,c||a$b$1,2,3,c",
+      "a$b$1,2,3,c|AAAA", /* a good node doesn't save a bad one */
+      "AAAA|a$b$1,2,3,c",
+  };
+  for (size_t i = 0; i < NELEMS(bad_gossip); i++) {
+    parse_add_gossip(tc, "", bad_gossip[i]);
+  }
+  parse_add_gossip(tc, "a$b$1,2,3,c", "a$b$1,2,3,c");
+  parse_add(tc, MSG_REQ_REDIS_GET, "last", "get last");
+
+  /* gossip whose header says it's longer than any mbuf could hold: the
+   * parser used to take the length at its word, past the data it had */
+  tc = parse_case_new("dnode gossip too long", DATA_REDIS, true);
+  parse_add(tc, MSG_REQ_REDIS_SET, "foo1", "set foo1 bar1");
+  parse_reject_gossip(tc, 100000, "a$b$1,2,3,c");
 
   tc = parse_case_new("memcache", DATA_MEMCACHE, false);
   parse_add(tc, MSG_REQ_MC_GET, "k1 k2", "get k1 k2\r\n");
