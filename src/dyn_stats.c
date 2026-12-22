@@ -852,7 +852,8 @@ static rstatus_t stats_add_rack_details(struct stats *st,
   THROW_STATUS(stats_begin_nesting(&st->clus_desc_buf, &servers_str, true));
   uint32_t ni;
   for (ni = 0; ni < array_n(&rack->nodes); ni++) {
-    struct gossip_node *node = array_get(&rack->nodes, ni);
+    struct gossip_node *node =
+        *(struct gossip_node **)array_get(&rack->nodes, ni);
     THROW_STATUS(stats_begin_nesting(&st->clus_desc_buf, NULL, false));
     THROW_STATUS(stats_add_node_details(st, node));
     THROW_STATUS(stats_end_nesting(&st->clus_desc_buf, false));
@@ -871,7 +872,8 @@ static rstatus_t stats_add_dc_details(struct stats *st, struct gossip_dc *dc) {
   THROW_STATUS(stats_begin_nesting(&st->clus_desc_buf, &racks_str, true));
   uint32_t ri;
   for (ri = 0; ri < array_n(&dc->racks); ri++) {
-    struct gossip_rack *rack = array_get(&dc->racks, ri);
+    struct gossip_rack *rack =
+        *(struct gossip_rack **)array_get(&dc->racks, ri);
 
     THROW_STATUS(stats_begin_nesting(&st->clus_desc_buf, NULL, false));
     THROW_STATUS(stats_add_rack_details(st, rack));
@@ -910,7 +912,8 @@ static rstatus_t stats_make_cl_desc_rsp(struct stats *st) {
   THROW_STATUS(stats_begin_nesting(&st->clus_desc_buf, &dcs_str, true));
   uint32_t di;
   for (di = 0; di < array_n(&gn_pool.datacenters); di++) {
-    struct gossip_dc *dc = array_get(&gn_pool.datacenters, di);
+    struct gossip_dc *dc =
+        *(struct gossip_dc **)array_get(&gn_pool.datacenters, di);
 
     THROW_STATUS(stats_begin_nesting(&st->clus_desc_buf, NULL, false));
     THROW_STATUS(stats_add_dc_details(st, dc));

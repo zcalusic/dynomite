@@ -3,12 +3,14 @@
 enabled and one seed, which is this test listening on that seed's address,
 so it sees what the node gossips. A node that is joining must announce
 itself; well formed gossip must add its nodes to what the node gossips on;
-gossip that isn't, a flood of it, and nodes whose names make the node's own
-gossip larger than one message can be, must leave it running and gossiping.
+gossip that isn't, a flood of it, datacenters, racks and nodes by the dozen,
+and nodes whose names make the node's own gossip larger than one message can
+be, must leave it running and gossiping.
 Most of what this guards against is memory corruption that a plain build
 can survive: the sanitizer build of CI's "Sanitizers" jobs is what catches
 it. test/run_tests.sh runs it after the cluster runs."""
 import re
+import selectors
 import socket
 import sys
 import threading
@@ -22,7 +24,7 @@ from dyno_cluster import DynoCluster
 from dyno_node import DynoNode
 from utils import generate_ips, setup_temp_dir, wait_for
 
-GOSSIP_INTERVAL = 0.3
+GOSSIP_INTERVAL = 0.1
 REQUEST = dict(cluster_desc=[dict(name='dc1', racks=[['rack1', 1]])],
                conf=dict(enable_gossip=True,
                          gos_interval=int(GOSSIP_INTERVAL * 1000)))
@@ -57,53 +59,71 @@ def parse(payload):
     return nodes
 
 class FakePeer(object):
-    """Listens where the node's seed is said to be, and keeps the gossip the
-    node sends there."""
-    def __init__(self, ip, port):
-        self.sock = socket.create_server((ip, port))
+    """Listens where the node's peers are said to be, its seed and the
+    nodes gossiped to it, and keeps the gossip the node sends there: a node
+    gossips to one peer per round, any of them."""
+    def __init__(self, port):
+        self.port = port
+        self.selector = selectors.DefaultSelector()
         self.lock = threading.Lock()
         self.payloads = []
-        threading.Thread(target=self._accept, daemon=True).start()
+        self.closed = False
+        self.thread = threading.Thread(target=self._run, daemon=True)
+        self.thread.start()
+
+    def listen(self, ip):
+        sock = socket.create_server((ip, self.port), backlog=16)
+        sock.setblocking(False)
+        with self.lock:
+            self.selector.register(sock, selectors.EVENT_READ, None)
 
     def close(self):
-        # wakes the accept(), which would keep the address in use
-        self.sock.shutdown(socket.SHUT_RDWR)
-        self.sock.close()
+        self.closed = True
+        self.thread.join()
+        for key in list(self.selector.get_map().values()):
+            key.fileobj.close()
+        self.selector.close()
 
-    def _accept(self):
-        while True:
-            try:
-                conn, _ = self.sock.accept()
-            except OSError:
-                return
-            threading.Thread(target=self._read, args=(conn,),
-                             daemon=True).start()
-
-    def _read(self, conn):
-        buf = b''
-        with conn:
-            while True:
+    def _run(self):
+        while not self.closed:
+            with self.lock:
+                events = self.selector.select(timeout=0)
+            if not events:
+                time.sleep(0.01)
+            for key, _ in events:
+                if key.data is None:
+                    conn, _ = key.fileobj.accept()
+                    conn.setblocking(False)
+                    with self.lock:
+                        self.selector.register(conn, selectors.EVENT_READ,
+                                               bytearray())
+                    continue
                 try:
-                    data = conn.recv(65536)
+                    data = key.fileobj.recv(65536)
                 except OSError:
-                    return
+                    data = b''
                 if not data:
-                    return
-                buf = self._take(buf + data)
+                    with self.lock:
+                        self.selector.unregister(key.fileobj)
+                    key.fileobj.close()
+                    continue
+                key.data.extend(data)
+                self._take(key.data)
 
     def _take(self, buf):
-        """Takes the whole messages off buf, and returns the rest."""
+        """Takes the whole messages off buf."""
         while True:
             m = HEADER.search(buf)
             if m is None:
-                return buf
+                return
             end = m.end() + int(m.group(3))
             if len(buf) < end:
-                return buf[m.start():]
+                del buf[:m.start()]
+                return
             if int(m.group(2)) == GOSSIP_SYN:
                 with self.lock:
-                    self.payloads.append(buf[m.end():end])
-            buf = buf[end:]
+                    self.payloads.append(bytes(buf[m.end():end]))
+            del buf[:end]
 
     def count(self):
         with self.lock:
@@ -124,7 +144,8 @@ class GossipNode(DynoNode):
         self.peer_ip = peer_ip
 
     def launch(self):
-        self.peer = FakePeer(self.peer_ip, self.spec.dnode_port)
+        self.peer = FakePeer(self.spec.dnode_port)
+        self.peer.listen(self.peer_ip)
         super(GossipNode, self).launch()
         try:
             wait_for('the datastore of ' + self.ip, self.ping_ok, 15)
@@ -171,7 +192,7 @@ class GossipNode(DynoNode):
             # the node reads it all before the connection goes
             time.sleep(0.2)
 
-    def gossiped(self, cond, what, timeout=15):
+    def gossiped(self, cond, what, timeout=30):
         """Waits for gossip from the node, sent from now on, whose nodes
         satisfy cond, and returns them. Every message in between must be
         well formed and fit in one mbuf of the peer that takes it."""
@@ -204,6 +225,7 @@ def check_gossip(spec, peer_ip):
     with node:
         known = {node.me(), node.seed()}
         added = ('dc1', SEED_RACK, 12345)
+        node.peer.listen('127.0.3.1')
         node.send([record(*added, '127.0.3.1').encode()])
         nodes = node.gossiped(lambda nodes: added in nodes, 'the node added')
         assert nodes[added] == '127.0.3.1', nodes[added]
@@ -258,6 +280,45 @@ def check_long_names(spec, peer_ip):
         print("\t-{} of 33 nodes gossiped in one message, {} left out".format(
             len(nodes), left_out))
 
+def check_ring_growth(spec, peer_ip):
+    print("Checking gossip that makes the ring grow")
+    node = GossipNode(spec, peer_ip)
+    with node:
+        # more datacenters, racks in a datacenter and nodes in a rack than
+        # the node has room for to start with
+        new = {}
+        for i in range(8):
+            new[('dc{}'.format(i + 2), 'rack1', 100 + i)] = \
+                '127.0.4.{}'.format(i + 1)
+        for i in range(60):
+            new[('dc1', 'r{}'.format(i), 200 + i)] = '127.0.5.{}'.format(i + 1)
+        for i in range(210):
+            new[('dc1', 'big', 1000 + i)] = '127.0.6.{}'.format(i + 1)
+        for address in new.values():
+            node.peer.listen(address)
+        records = [record(*key, address) for key, address in new.items()]
+        for first in range(0, len(records), 50):
+            node.send(['|'.join(records[first:first + 50]).encode()])
+        nodes = node.gossiped(lambda nodes: all(key in nodes for key in new),
+                              'the {} nodes added'.format(len(new)))
+        expected = dict(new)
+        expected[node.me()] = nodes[node.me()]
+        expected[node.seed()] = nodes[node.seed()]
+        assert nodes == expected, set(nodes.items()) ^ set(expected.items())
+
+        # the stats port reads the same ring
+        r = requests.get('http://{}:{}/cluster_describe'.format(
+            node.ip, node.spec.stats_port), timeout=5)
+        racks = dict((dc['name'], dict((rack['name'], len(rack['servers']))
+                                       for rack in dc['racks']))
+                     for dc in r.json()['dcs'])
+        assert len(racks) == 9, sorted(racks)
+        assert len(racks['dc1']) == 63, sorted(racks['dc1'])
+        assert racks['dc1']['big'] == 210, racks['dc1']['big']
+        assert node.alive()
+        print("\t-{} nodes in 9 datacenters and 63 racks of one gossiped "
+              "on".format(len(nodes)))
+
 def main():
     temp = setup_temp_dir()
     request_file = str(temp / 'gossip_request.yaml')
@@ -269,6 +330,7 @@ def main():
 
     with local.cwd(temp):
         check_gossip(spec, peer_ip)
+        check_ring_growth(spec, peer_ip)
         check_long_names(spec, peer_ip)
 
     print("All gossip tests ran fine")

@@ -510,11 +510,36 @@ static rstatus_t parse_seeds(struct string *seeds, struct string *dc_name,
   return GOS_OK;
 }
 
+/*
+ * The gossip thread finds its datacenters, racks and nodes through dicts
+ * that point at them and at the names inside them, and current_node points
+ * at one, so each is allocated on its own and never moves. The arrays, which
+ * move what they hold when they grow, hold only pointers to them.
+ *
+ * Allocates a zeroed object of the given size and appends it to the array.
+ */
+static void *gossip_new(struct array *a, size_t size) {
+  void *obj = dn_zalloc(size);
+  void **elem;
+
+  if (obj == NULL) {
+    return NULL;
+  }
+  elem = array_push(a);
+  if (elem == NULL) {
+    dn_free(obj);
+    return NULL;
+  }
+  *elem = obj;
+
+  return obj;
+}
+
 static rstatus_t gossip_dc_init(struct gossip_dc *g_dc, struct string *dc) {
   rstatus_t status;
   g_dc->dict_rack = dictCreate(&string_table_dict_type, NULL);
   string_copy(&g_dc->name, dc->data, dc->len);
-  status = array_init(&g_dc->racks, 50, sizeof(struct gossip_rack));
+  status = array_init(&g_dc->racks, 50, sizeof(struct gossip_rack *));
   return status;
 }
 
@@ -527,7 +552,7 @@ static rstatus_t gossip_rack_init(struct gossip_rack *g_rack, struct string *dc,
   string_copy(&g_rack->dc, dc->data, dc->len);
   g_rack->nnodes = 0;
   g_rack->nlive_nodes = 0;
-  status = array_init(&g_rack->nodes, 200, sizeof(struct gossip_node));
+  status = array_init(&g_rack->nodes, 200, sizeof(struct gossip_node *));
 
   return status;
 }
@@ -549,7 +574,10 @@ static struct gossip_node *gossip_add_node_to_rack(
     return NULL;  // bad data
   }
 
-  struct gossip_node *gnode = (struct gossip_node *)array_push(&g_rack->nodes);
+  struct gossip_node *gnode = gossip_new(&g_rack->nodes, sizeof(*gnode));
+  if (gnode == NULL) {
+    return NULL;
+  }
   node_init(gnode);
   status = string_copy(&gnode->dc, dc->data, dc->len);
   status = string_copy(&gnode->rack, g_rack->name.data, g_rack->name.len);
@@ -654,7 +682,10 @@ static rstatus_t gossip_add_node_if_absent(
   struct gossip_dc *g_dc = dictFetchValue(gn_pool.dict_dc, dc);
   if (g_dc == NULL) {
     log_info("We don't have this datacenter? '%.*s' ", dc->len, dc->data);
-    g_dc = array_push(&gn_pool.datacenters);
+    g_dc = gossip_new(&gn_pool.datacenters, sizeof(*g_dc));
+    if (g_dc == NULL) {
+      return DN_ENOMEM;
+    }
     gossip_dc_init(g_dc, dc);
     dictAdd(gn_pool.dict_dc, &g_dc->name, g_dc);
   } else {
@@ -665,7 +696,10 @@ static rstatus_t gossip_add_node_if_absent(
   struct gossip_rack *g_rack = dictFetchValue(g_dc->dict_rack, rack);
   if (g_rack == NULL) {
     log_info("We don't have this rack? '%.*s' ", rack->len, rack->data);
-    g_rack = array_push(&g_dc->racks);
+    g_rack = gossip_new(&g_dc->racks, sizeof(*g_rack));
+    if (g_rack == NULL) {
+      return DN_ENOMEM;
+    }
     gossip_rack_init(g_rack, dc, rack);
     dictAdd(g_dc->dict_rack, &g_rack->name, g_rack);
   } else {
@@ -943,7 +977,7 @@ rstatus_t gossip_pool_init(struct context *ctx) {
   if (n_dc == 0) return DN_OK;
 
   if (n_dc > 0) {
-    status = array_init(&gn_pool.datacenters, n_dc, sizeof(struct gossip_dc));
+    status = array_init(&gn_pool.datacenters, n_dc, sizeof(struct gossip_dc *));
     if (status != DN_OK) {
       return status;
     }
@@ -960,7 +994,11 @@ rstatus_t gossip_pool_init(struct context *ctx) {
       struct rack *rack = array_get(&dc->racks, rack_index);
 
       if (dictFind(gn_pool.dict_dc, rack->dc) == NULL) {
-        struct gossip_dc *g_dc = array_push(&gn_pool.datacenters);
+        struct gossip_dc *g_dc =
+            gossip_new(&gn_pool.datacenters, sizeof(*g_dc));
+        if (g_dc == NULL) {
+          return DN_ENOMEM;
+        }
         gossip_dc_init(g_dc, rack->dc);
         dictAdd(gn_pool.dict_dc, &g_dc->name, g_dc);
       }
@@ -969,7 +1007,10 @@ rstatus_t gossip_pool_init(struct context *ctx) {
       if (dictFind(g_dc->dict_rack, rack->name) == NULL) {
         log_debug(LOG_VERB, "What?? No rack in Dict for rack         : '%.*s'",
                   rack->name->len, rack->name->data);
-        struct gossip_rack *g_rack = array_push(&g_dc->racks);
+        struct gossip_rack *g_rack = gossip_new(&g_dc->racks, sizeof(*g_rack));
+        if (g_rack == NULL) {
+          return DN_ENOMEM;
+        }
         gossip_rack_init(g_rack, rack->dc, rack->name);
         dictAdd(g_dc->dict_rack, &g_rack->name, g_rack);
       }
@@ -981,7 +1022,10 @@ rstatus_t gossip_pool_init(struct context *ctx) {
     struct node *peer = *(struct node **)array_get(&sp->peers, i);
     struct gossip_dc *g_dc = dictFetchValue(gn_pool.dict_dc, &peer->dc);
     struct gossip_rack *g_rack = dictFetchValue(g_dc->dict_rack, &peer->rack);
-    struct gossip_node *gnode = array_push(&g_rack->nodes);
+    struct gossip_node *gnode = gossip_new(&g_rack->nodes, sizeof(*gnode));
+    if (gnode == NULL) {
+      return DN_ENOMEM;
+    }
 
     node_init(gnode);
 
@@ -1053,7 +1097,7 @@ void gossip_debug(void) {
     log_debug(LOG_VERB,
               "===============Gossip dump===============================");
     struct gossip_dc *g_dc =
-        (struct gossip_dc *)array_get(&gn_pool.datacenters, i);
+        *(struct gossip_dc **)array_get(&gn_pool.datacenters, i);
     log_debug(LOG_VERB, "\tDC name           : '%.*s'", g_dc->name.len,
               g_dc->name.data);
     log_debug(LOG_VERB,
@@ -1062,7 +1106,7 @@ void gossip_debug(void) {
     uint32_t k, kelem;
     for (k = 0, kelem = array_n(&g_dc->racks); k < kelem; k++) {
       struct gossip_rack *g_rack =
-          (struct gossip_rack *)array_get(&g_dc->racks, k);
+          *(struct gossip_rack **)array_get(&g_dc->racks, k);
 
       log_debug(LOG_VERB, "\tRACK name         : '%.*s'", g_rack->name.len,
                 g_rack->name.data);
@@ -1072,7 +1116,7 @@ void gossip_debug(void) {
       for (jj = 0; jj < array_n(&g_rack->nodes); jj++) {
         log_debug(LOG_VERB, "-----------------------------------------");
         struct gossip_node *node =
-            (struct gossip_node *)array_get(&g_rack->nodes, jj);
+            *(struct gossip_node **)array_get(&g_rack->nodes, jj);
         log_debug(LOG_VERB, "\t\tNode name          : '%.*s'", node->name.len,
                   node->name.data);
         log_debug(LOG_VERB, "\t\tNode pname         : '%.*s'", node->pname.len,

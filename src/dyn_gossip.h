@@ -43,14 +43,14 @@ struct gossip_rack {
   struct string dc;
   uint32_t nnodes;      /* # total nodes */
   uint32_t nlive_nodes; /* # live nodes */
-  struct array nodes;   /* nodes */
+  struct array nodes;   /* struct gossip_node *: the nodes */
   dict *dict_token_nodes;
   dict *dict_name_nodes;
 };
 
 struct gossip_dc {
   struct string name; /* datacenter name */
-  struct array racks; /* list of gossip_rack in a datacenter */
+  struct array racks; /* struct gossip_rack *: the racks in a datacenter */
   dict *dict_rack;
 };
 
@@ -59,7 +59,7 @@ struct gossip_node_pool {
   uint32_t idx;                    /* pool index */
   struct context *ctx;             /* owner context */
   seeds_provider_t seeds_provider; /* seeds provider */
-  struct array datacenters;        /* gossip datacenters */
+  struct array datacenters;        /* struct gossip_dc *: the datacenters */
   int64_t last_run;                /* last time run in usec */
   msec_t g_interval;               /* gossip interval */
   dict *dict_dc;
