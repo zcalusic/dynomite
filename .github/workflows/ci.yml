@@ -156,7 +156,7 @@ jobs:
             tests: >-
               test/tls_test.py test/seed_test.py test/nofile_test.py
               test/gossip_test.py test/peer_reply_test.py
-              test/client_close_test.py
+              test/client_close_test.py test/read_repair_test.py
     container: ${{ vars.CI_IMAGE || 'zcalusic/debian-trixie' }}
     env:
       DYN_TEST_DATASTORE: ${{ matrix.backend.datastore || 'redis' }}

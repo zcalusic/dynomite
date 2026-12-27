@@ -11,8 +11,9 @@
 # test/each_safe_quorum_request.yaml, then the peer TLS checks in
 # test/tls_test.py, the seed resolution checks in test/seed_test.py, the
 # open file limit checks in test/nofile_test.py, the gossip checks in
-# test/gossip_test.py, the peer reply checks in test/peer_reply_test.py and
-# the connection close checks in test/client_close_test.py.
+# test/gossip_test.py, the peer reply checks in test/peer_reply_test.py, the
+# connection close checks in test/client_close_test.py and the read repair
+# checks in test/read_repair_test.py.
 #
 # The datastore is Valkey or Redis, or memcached with
 # DYN_TEST_DATASTORE=memcache, which runs the request files only (the test
@@ -47,7 +48,7 @@ if [ "$#" -eq 0 ]; then
     if [ "${DYN_TEST_DATASTORE:-redis}" != memcache ]; then
         set -- "$@" test/tls_test.py test/seed_test.py test/nofile_test.py \
             test/gossip_test.py test/peer_reply_test.py \
-            test/client_close_test.py
+            test/client_close_test.py test/read_repair_test.py
     fi
 fi
 

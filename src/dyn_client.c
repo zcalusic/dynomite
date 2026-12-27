@@ -975,6 +975,12 @@ static rstatus_t admin_req_forward_local_datastore(struct context *ctx,
   return req_forward_local_datastore(ctx, c_conn, req, key, keylen, dyn_error_code);
 }
 
+/*
+ * Sends 'req' to 'peer', the local node included, or a copy of it if it's for
+ * another rack or DC. A message Dynomite made itself, marked swallow, is always
+ * copied: the copies' responses are dropped, its errors are told to nobody, and
+ * the caller frees it.
+ */
 rstatus_t req_forward_to_peer(struct context *ctx, struct conn *c_conn,
     struct msg *req, struct node *peer, uint8_t* key, uint32_t keylen,
     struct mbuf *orig_mbuf, bool force_copy, bool force_swallow,
@@ -984,28 +990,23 @@ rstatus_t req_forward_to_peer(struct context *ctx, struct conn *c_conn,
 
   bool same_dc = false;
   bool same_rack = false;
+  bool internal = req->swallow;
+  bool copy;
   struct msg *rack_msg = NULL;
+  struct server_pool *pool = c_conn->owner;
+  ASSERT(pool != NULL);
 
   if (peer->is_local) {
     // Since the peer is the same as this node, it's the same DC and rack.
     same_dc = same_rack = true;
-    // If the peer is pointing to the current node itself, forward it directly to the
-    // datastore.
-    status = req_forward_local_datastore(ctx, c_conn, req, key, keylen, dyn_error_code);
-    if (status != DN_OK) {
-      log_error("Failed to forward request to local datastore.");
-      goto error;
-    }
-    return status;
+    copy = internal;
+  } else {
+    // Figure out if the peer is in the same DC or rack.
+    same_dc = peer->is_same_dc;
+    same_rack = !(string_compare(&peer->rack, &pool->rack)) && same_dc;
+    copy = internal || force_copy || !same_rack;
   }
-
-  struct server_pool *pool = c_conn->owner;
-  ASSERT(pool != NULL);
-
-  // Figure out if the peer is in the same DC or rack.
-  same_dc = peer->is_same_dc;
-  same_rack = !(string_compare(&peer->rack, &pool->rack)) && same_dc;
-  if (force_copy || !same_rack) {
+  if (copy) {
     // Make a copy of the message if forced or if the peer is not on the same rack or DC.
     rack_msg = msg_get(c_conn, req->is_request, __FUNCTION__);
     if (rack_msg == NULL) {
@@ -1017,6 +1018,18 @@ rstatus_t req_forward_to_peer(struct context *ctx, struct conn *c_conn,
     msg_clone(req, orig_mbuf, rack_msg);
   } else {
     rack_msg = req;
+  }
+
+  if (peer->is_local) {
+    // If the peer is pointing to the current node itself, forward it directly to the
+    // datastore.
+    status = req_forward_local_datastore(ctx, c_conn, rack_msg, key, keylen,
+                                         dyn_error_code);
+    if (status != DN_OK) {
+      log_error("Failed to forward request to local datastore.");
+      goto error;
+    }
+    return status;
   }
 
   if (!(same_dc && same_rack) || force_swallow) {
@@ -1070,8 +1083,11 @@ rstatus_t req_forward_to_peer(struct context *ctx, struct conn *c_conn,
   // Forward errors only if we failed to talk to the same DC, or under
   // DC_EACH_SAFE_QUORUM, which waits for a quorum of every DC's racks: without
   // this error the request would never complete. Other cross-DC errors are
-  // ignored.
-  if (!same_dc && req->consistency == DC_EACH_SAFE_QUORUM) {
+  // ignored, and so are those of a message Dynomite made itself.
+  if (internal) {
+    log_info("%s couldn't be sent: %s", print_obj(req),
+             dn_strerror(*dyn_error_code));
+  } else if (!same_dc && req->consistency == DC_EACH_SAFE_QUORUM) {
     req_forward_error_for_dc(ctx, c_conn, (rack_msg ? rack_msg : req), status,
                              *dyn_error_code, &peer->dc);
   } else if (same_dc) {
@@ -1097,7 +1113,7 @@ rstatus_t req_forward_to_peer(struct context *ctx, struct conn *c_conn,
     }
   }
   // Release the copy if we made one above.
-  if (rack_msg != NULL && (force_copy || !same_rack)) {
+  if (rack_msg != NULL && copy) {
     req_put(rack_msg);
   }
   return status;
@@ -1295,8 +1311,11 @@ static void req_forward(struct context *ctx, struct conn *c_conn,
   struct server_pool *pool = c_conn->owner;
   dyn_error_t dyn_error_code = DYNOMITE_OK;
   rstatus_t s = DN_OK;
+  // Made by Dynomite: nobody waits for a response, see req_forward_to_peer().
+  bool internal = req->swallow;
 
   ASSERT(c_conn->type == CONN_CLIENT);
+  ASSERT(!internal || req->msg_routing == ROUTING_NORMAL);
 
   if (req->is_read) {
     if (req->type != MSG_REQ_REDIS_PING) stats_pool_incr(ctx, client_read_requests);
@@ -1315,7 +1334,7 @@ static void req_forward(struct context *ctx, struct conn *c_conn,
   // Add the message to the dict, if a response is expected: only a response
   // takes it out again, and the client connection waits for the dict to be
   // empty before it's freed.
-  if (req->expect_datastore_reply) {
+  if (req->expect_datastore_reply && !internal) {
     dictAdd(c_conn->outstanding_msgs_dict, &req->id, req);
   }
 
@@ -1325,7 +1344,7 @@ static void req_forward(struct context *ctx, struct conn *c_conn,
   struct mbuf *orig_mbuf = STAILQ_FIRST(&req->mhdr);
 
   // Enqueue message 'req' into the client outq, if a response is expected.
-  if (req->expect_datastore_reply) {
+  if (req->expect_datastore_reply && !internal) {
     conn_enqueue_outq(ctx, c_conn, req);
   }
 
@@ -1334,7 +1353,9 @@ static void req_forward(struct context *ctx, struct conn *c_conn,
   if (s != DN_OK) {
     // If this was an invalid request, we forward an error: the verify
     // functions return DN_OK or a dyn_error_t.
-    req_forward_error(ctx, c_conn, req, DN_OK, (dyn_error_t)s);
+    if (!internal) {
+      req_forward_error(ctx, c_conn, req, DN_OK, (dyn_error_t)s);
+    }
     return;
   }
 
@@ -1351,8 +1372,12 @@ static void req_forward(struct context *ctx, struct conn *c_conn,
     }
   }
 
-  req->consistency = req->is_read ? conn_get_read_consistency(c_conn)
-                                  : conn_get_write_consistency(c_conn);
+  if (internal) {
+    req->consistency = DC_ONE;
+  } else {
+    req->consistency = req->is_read ? conn_get_read_consistency(c_conn)
+                                    : conn_get_write_consistency(c_conn);
+  }
 
   if (req->msg_routing == ROUTING_LOCAL_NODE_ONLY) {
     // Strictly local host only
@@ -1605,7 +1630,10 @@ static rstatus_t msg_quorum_rsp_handler(struct context *ctx, struct msg *req,
       // Check if we can delete tombstone metadata.
       rstatus_t status = g_clear_repair_md_for_key(ctx, req, &cleanup_msg);
       if (status == DN_OK) {
+        // Its copies are on their way.
         req_forward(ctx, req->owner, cleanup_msg);
+        cleanup_msg->awaiting_rsps = 0;
+        req_put(cleanup_msg);
       }
       return DN_NOOPS;
     }

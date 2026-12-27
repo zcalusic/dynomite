@@ -212,11 +212,14 @@ static bool perform_repairs_if_necessary(struct context *ctx, struct response_mg
     struct keypos *key_pos = (struct keypos*)array_get(rspmgr->msg->keys, 0);
     uint32_t keylen = (uint32_t)(key_pos->end - key_pos->start);
     int i;
+
+    // Only copies of it are sent, and their responses dropped.
+    repair_msg->swallow = 1;
     for (i = 0; i < rspmgr->good_responses; ++i) {
       if (rspmgr->responses[i]->needs_repair == false) continue;
 
       rstatus_t status;
-      dyn_error_t dyn_error_code;
+      dyn_error_t dyn_error_code = DYNOMITE_OK;
       struct conn *rsp_conn = rspmgr->responses[i]->owner;
       struct node *target_peer;
 
@@ -245,6 +248,7 @@ static bool perform_repairs_if_necessary(struct context *ctx, struct response_mg
 
       IGNORE_RET_VAL(status);
     }
+    req_put(repair_msg);
     return true;
   }
   return false;

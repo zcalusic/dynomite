@@ -921,10 +921,8 @@ rstatus_t redis_clear_repair_md_for_key(struct context *ctx, struct msg *req,
   // If we were unsuccessful in creating the script, do nothing.
   if (create_status != DN_OK) return DN_NOOPS;
 
-  // This is a best effort command, don't attempt to capture any responses to it.
-  (*new_msg_ptr)->expect_datastore_reply = false;
-  (*new_msg_ptr)->awaiting_rsps = 0;
-
-  //req_forward(ctx, req->owner, cleanup_msg);
+  // This is a best effort command, so nobody waits for its responses. But Redis
+  // does answer it, and that has to be taken off the connection.
+  (*new_msg_ptr)->swallow = 1;
   return DN_OK;
 }
