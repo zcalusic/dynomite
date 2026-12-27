@@ -1486,6 +1486,9 @@ static rstatus_t rewrite_query_with_timestamp_md(struct msg **req, struct contex
     // is the msg considered from here on, and record the original msg for later
     // reference.
     new_req->orig_msg = *req;
+    // It takes the place of a fragment, if that's what the original is.
+    new_req->frag_id = (*req)->frag_id;
+    new_req->frag_owner = (*req)->frag_owner;
     *req = new_req;
     (*req)->orig_type = orig_msg_type;
   }
@@ -1536,19 +1539,33 @@ void req_recv_done(struct context *ctx, struct conn *conn, struct msg *req,
   status = fragment_query_if_necessary(req, conn, &frag_msgq);
   if (status != DN_OK) goto error;
 
-  status = rewrite_query_with_timestamp_md(&req, ctx);
-  if (status != DN_OK) goto error;
-
   /* if no fragment happened */
   if (TAILQ_EMPTY(&frag_msgq)) {
+    status = rewrite_query_with_timestamp_md(&req, ctx);
+    if (status != DN_OK) goto error;
     req_forward(ctx, conn, req);
     return;
+  }
+
+  // The fragments are rewritten, and not the request they are of: that one is
+  // only here to put their responses together.
+  struct msg *sub_msg, *tmsg;
+  for (sub_msg = TAILQ_FIRST(&frag_msgq); sub_msg != NULL; sub_msg = tmsg) {
+    struct msg *new_msg = sub_msg;
+    tmsg = TAILQ_NEXT(sub_msg, m_tqe);
+
+    sub_msg->timestamp = req->timestamp;
+    status = rewrite_query_with_timestamp_md(&new_msg, ctx);
+    if (status != DN_OK) goto error;
+    if (new_msg != sub_msg) {
+      TAILQ_INSERT_AFTER(&frag_msgq, sub_msg, new_msg, m_tqe);
+      TAILQ_REMOVE(&frag_msgq, sub_msg, m_tqe);
+    }
   }
 
   status = req_make_reply(ctx, conn, req);
   if (status != DN_OK) goto error;
 
-  struct msg *sub_msg, *tmsg;
   for (sub_msg = TAILQ_FIRST(&frag_msgq); sub_msg != NULL; sub_msg = tmsg) {
     tmsg = TAILQ_NEXT(sub_msg, m_tqe);
 

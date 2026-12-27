@@ -130,6 +130,37 @@ def check_pipelined_writes(cluster):
     client.close()
     print("\t-{} keys written 3 times and deleted".format(len(keys)))
 
+def check_multikey(cluster):
+    """Commands with several keys are split, DEL into one script per key."""
+    print("Checking commands with several keys")
+    client = Client(cluster.nodes[0])
+    before = in_use_at_rest(cluster)
+    keys = ['multi_{}'.format(i) for i in range(20)]
+    for n in (2, len(keys)):
+        for key in keys[:n]:
+            assert client.pipeline(('SET', key, 'v')) == [b'+OK']
+        for key in keys[:n]:
+            wait_for('all replicas of ' + key,
+                     lambda: len(replicas(cluster, key)) == 3, 5)
+        exists, deleted, again, gone = client.pipeline(
+            ('EXISTS', *keys[:n]), ('DEL', *keys[:n], 'multi_missing'),
+            ('DEL', *keys[:n]), ('EXISTS', *keys[:n]))
+        assert exists == deleted == b':%d' % n, (exists, deleted)
+        assert again == gone == b':0', (again, gone)
+        for key in keys[:n]:
+            wait_for('{} deleted everywhere'.format(key),
+                     lambda: not replicas(cluster, key), 5)
+            assert client.pipeline(('GET', key)) == [None]
+            # the script took the key out of the keys that exist
+            for node in cluster.nodes:
+                conn = node.get_data_store_connection()
+                assert conn.zscore(ADD_SET, key) is None, (node.ip, key)
+                # and of the metadata, not one key into another
+                assert conn.type(key) == b'none', (node.ip, key)
+    client.close()
+    check_all_freed(cluster, before)
+    print("\t-EXISTS and DEL of up to {} keys".format(len(keys)))
+
 def replicas(cluster, key):
     """The datastore connections of the nodes that have key."""
     conns = [node.get_data_store_connection() for node in cluster.nodes]
@@ -180,6 +211,7 @@ def main():
             check_cleanups(cluster)
             check_repairs_freed(cluster)
             check_pipelined_writes(cluster)
+            check_multikey(cluster)
 
     print("All read repair tests ran fine")
     return 0

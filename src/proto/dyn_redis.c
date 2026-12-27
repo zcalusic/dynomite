@@ -3740,7 +3740,8 @@ void redis_pre_coalesce(struct msg *rsp) {
     case MSG_RSP_REDIS_INTEGER:
       /* only redis 'del' fragmented request sends back integer reply */
       ASSERT((req->type == MSG_REQ_REDIS_DEL) ||
-             (req->type == MSG_REQ_REDIS_EXISTS));
+             (req->type == MSG_REQ_REDIS_EXISTS) ||
+             (req->orig_type == MSG_REQ_REDIS_DEL));
 
       mbuf = STAILQ_FIRST(&rsp->mhdr);
       /*
@@ -4014,11 +4015,15 @@ static rstatus_t redis_fragment_argx(struct msg *r, struct server_pool *pool,
   struct msg **sub_msgs;
   uint32_t i;
   rstatus_t status;
+  // With read repairs each fragment of a DEL is rewritten as a script, which
+  // takes one key.
+  bool per_key = r->type == MSG_REQ_REDIS_DEL && is_read_repairs_enabled();
 
   ASSERT(array_n(r->keys) == (r->ntokens - 1) / key_step);
 
-  uint32_t total_peers = array_n(&pool->peers);
-  sub_msgs = dn_zalloc(total_peers * sizeof(*sub_msgs));
+  // One per peer, or per key.
+  uint32_t max_frags = per_key ? array_n(r->keys) : array_n(&pool->peers);
+  sub_msgs = dn_zalloc(max_frags * sizeof(*sub_msgs));
   if (sub_msgs == NULL) {
     return DN_ENOMEM;
   }
@@ -4057,9 +4062,10 @@ static rstatus_t redis_fragment_argx(struct msg *r, struct server_pool *pool,
   for (i = 0; i < array_n(r->keys); i++) {
     struct keypos *kpos = array_get(r->keys, i);
     // use hash-tagged start and end for forwarding.
-    uint32_t idx = dnode_peer_idx_for_key_on_rack(
-        pool, rack, kpos->tag_start,
-        (uint32_t)(kpos->tag_end - kpos->tag_start));
+    uint32_t idx = per_key ? i
+                           : dnode_peer_idx_for_key_on_rack(
+                                 pool, rack, kpos->tag_start,
+                                 (uint32_t)(kpos->tag_end - kpos->tag_start));
     if (sub_msgs[idx] == NULL) {
       sub_msgs[idx] = msg_get(r->owner, r->is_request, __FUNCTION__);
       if (sub_msgs[idx] == NULL) {
@@ -4090,9 +4096,10 @@ static rstatus_t redis_fragment_argx(struct msg *r, struct server_pool *pool,
     struct msg *sub_msg;
     struct keypos *kpos = array_get(r->keys, i);
     // use hash-tagged start and end for forwarding.
-    uint32_t idx = dnode_peer_idx_for_key_on_rack(
-        pool, rack, kpos->tag_start,
-        (uint32_t)(kpos->tag_end - kpos->tag_start));
+    uint32_t idx = per_key ? i
+                           : dnode_peer_idx_for_key_on_rack(
+                                 pool, rack, kpos->tag_start,
+                                 (uint32_t)(kpos->tag_end - kpos->tag_start));
 
     // We already created the 'sub_msg' in the previous loop.
     ASSERT(sub_msgs[idx] != NULL);
