@@ -96,7 +96,7 @@ static void client_unref_internal_try_put(struct conn *conn) {
   ASSERT(conn->waiting_to_unref);
   unsigned long msgs = dictSize(conn->outstanding_msgs_dict);
   if (msgs != 0) {
-    log_warn("%s Waiting for %lu outstanding messages", print_obj(conn), msgs);
+    log_info("%s still has %lu outstanding messages", print_obj(conn), msgs);
     return;
   }
   ASSERT(conn->owner != NULL);
@@ -118,6 +118,11 @@ static void client_unref_and_try_put(struct conn *conn) {
   ASSERT(TAILQ_COUNT(&pool->c_conn_q) != 0);
   TAILQ_REMOVE(&pool->c_conn_q, conn, conn_tqe);
   conn->waiting_to_unref = 1;
+  // Once here, not for each response that comes in later.
+  unsigned long msgs = dictSize(conn->outstanding_msgs_dict);
+  if (msgs != 0) {
+    log_warn("%s Waiting for %lu outstanding messages", print_obj(conn), msgs);
+  }
   client_unref_internal_try_put(conn);
 }
 
@@ -208,19 +213,20 @@ static void client_close(struct context *ctx, struct conn *conn) {
     /* dequeue the message (request) from client outq */
     conn_dequeue_outq(ctx, conn, req);
 
-    if (req->done || req->selected_rsp) {
+    ASSERT(req->is_request);
+    if (!req->awaiting_rsps && (req->done || req->selected_rsp)) {
       log_info("%s close, discarding %s %s len %" PRIu32, print_obj(conn),
                req->is_error ? "error" : "completed", print_obj(req),
                req->mlen);
+      dictDelete(conn->outstanding_msgs_dict, &req->id);
       req_put(req);
     } else {
-      req->swallow = 1;
-
-      ASSERT(req->is_request);
-      ASSERT(req->selected_rsp == NULL);
-
-      log_info("%s close, schedule swallow of %s len %" PRIu32, print_obj(conn),
-               print_obj(req), req->mlen);
+      // Still waiting for responses, and maybe in a server connection's queue.
+      // It stays in the dict: client_handle_response() frees it with its last
+      // response, or the error made in place of one. Don't set swallow, that's
+      // for copies, which the server connection frees.
+      log_info("%s close, %s len %" PRIu32 " still awaits its responses",
+               print_obj(conn), print_obj(req), req->mlen);
     }
 
     stats_pool_incr(ctx, client_dropped_requests);

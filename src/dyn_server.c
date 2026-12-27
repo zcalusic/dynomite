@@ -208,10 +208,12 @@ static void server_ack_err(struct context *ctx, struct conn *conn,
   log_info("close %s req %s len %" PRIu32 " from %s %c %s", print_obj(conn),
            print_obj(req), req->mlen, print_obj(c_conn), conn->err ? ':' : ' ',
            conn->err ? strerror(conn->err) : " ");
+  // The handler may free req, if its client is gone; a copy is ours to free.
+  bool is_copy = req->swallow;
   rstatus_t status = conn_handle_response(ctx,
       c_conn, req->parent_id ? req->parent_id : req->id, rsp);
   IGNORE_RET_VAL(status);
-  if (req->swallow) req_put(req);
+  if (is_copy) req_put(req);
 }
 
 /*

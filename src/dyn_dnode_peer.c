@@ -330,10 +330,12 @@ static void dnode_peer_ack_err(struct context *ctx, struct conn *conn,
            " type %d %c %s",
            print_obj(conn), req->id, req->parent_id, req->mlen, req->type,
            conn->err ? ':' : ' ', conn->err ? strerror(conn->err) : " ");
+  // The handler may free req, if its client is gone; a copy is ours to free.
+  bool is_copy = req->swallow;
   rstatus_t status = conn_handle_response(ctx,
       c_conn, req->parent_id ? req->parent_id : req->id, rsp);
   IGNORE_RET_VAL(status);
-  if (req->swallow) req_put(req);
+  if (is_copy) req_put(req);
 }
 
 static void dnode_peer_failure(struct context *ctx, struct node *peer) {
@@ -1043,11 +1045,12 @@ static void dnode_rsp_forward_match(struct context *ctx, struct conn *peer_conn,
       "c_conn %s", print_obj(c_conn));
 
   dnode_rsp_forward_stats(ctx, rsp);
-  // c_conn owns response now
+  // c_conn owns response now, and may free req; a copy is ours to free
+  bool is_copy = req->swallow;
   status = conn_handle_response(ctx, c_conn,
                                 req->parent_id ? req->parent_id : req->id, rsp);
   IGNORE_RET_VAL(status);
-  if (req->swallow) {
+  if (is_copy) {
     log_info("swallow request %" PRIu64 ":%" PRIu64, req->id, req->parent_id);
     req_put(req);
   }
@@ -1172,10 +1175,12 @@ static void dnode_rsp_forward(struct context *ctx, struct conn *peer_conn,
               ", dummy err_rsp %" PRIu64 ":%" PRIu64,
               peer_conn->sd, req->id, req->parent_id, err_rsp->id,
               err_rsp->parent_id);
+    // The handler may free req; a copy is ours to free.
+    bool is_copy = req->swallow;
     rstatus_t status = conn_handle_response(ctx,
         c_conn, req->parent_id ? req->parent_id : req->id, err_rsp);
     IGNORE_RET_VAL(status);
-    if (req->swallow) {
+    if (is_copy) {
       log_debug(LOG_INFO, "swallow request %" PRIu64 ":%" PRIu64, req->id,
                 req->parent_id);
       req_put(req);

@@ -581,7 +581,8 @@ struct msg {
   unsigned expect_datastore_reply : 1; /* expect datastore reply */
   unsigned done : 1;                   /* done? */
   unsigned fdone : 1;                  /* all fragments are done? */
-  unsigned swallow : 1;                /* swallow response? */
+  unsigned swallow : 1;                /* a copy for another node: whoever
+                                          has it queued frees it */
   /* We need a way in dnode_rsp_send_next to remember if we already
    * did a dmsg_write of a dnode header in this message. If we do not remember
    * it, then if the same message gets attempted to be sent twice in

@@ -75,7 +75,14 @@ static struct msg *rsp_make_error(struct context *ctx, struct conn *conn,
         error_code = cmsg->error_code;
         dyn_error_code = cmsg->dyn_error_code;
       }
-      req_put(cmsg);
+      if (cmsg->awaiting_rsps) {
+        // The rest of a quorum's responses are still to come: the last one
+        // frees it, as for a request whose response was sent.
+        cmsg->rsp_sent = 1;
+      } else {
+        dictDelete(conn->outstanding_msgs_dict, &cmsg->id);
+        req_put(cmsg);
+      }
     }
   }
 

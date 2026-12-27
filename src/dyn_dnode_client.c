@@ -38,7 +38,7 @@ static void dnode_client_unref_internal_try_put(struct conn *conn) {
   ASSERT(conn->waiting_to_unref);
   unsigned long msgs = dictSize(conn->outstanding_msgs_dict);
   if (msgs != 0) {
-    log_warn("%s Waiting for %lu outstanding messages", print_obj(conn), msgs);
+    log_info("%s still has %lu outstanding messages", print_obj(conn), msgs);
     return;
   }
   struct server_pool *pool;
@@ -63,6 +63,11 @@ static void dnode_client_unref_and_try_put(struct conn *conn) {
   ASSERT(TAILQ_COUNT(&pool->c_conn_q) != 0);
   TAILQ_REMOVE(&pool->c_conn_q, conn, conn_tqe);
   conn->waiting_to_unref = 1;
+  // Once here, not for each response that comes in later.
+  unsigned long msgs = dictSize(conn->outstanding_msgs_dict);
+  if (msgs != 0) {
+    log_warn("%s Waiting for %lu outstanding messages", print_obj(conn), msgs);
+  }
   dnode_client_unref_internal_try_put(conn);
   log_debug(LOG_VVERB, "dyn: unref conn %p owner %p from pool '%.*s'", conn,
             pool, pool->name.len, pool->name.data);
@@ -178,15 +183,14 @@ static void dnode_client_close(struct context *ctx, struct conn *conn) {
       dictDelete(conn->outstanding_msgs_dict, &req->id);
       req_put(req);
     } else {
-      req->swallow = 1;
-
+      // It stays in the dict: dnode_client_handle_response() frees it when its
+      // response comes. Don't set swallow, see client_close().
       ASSERT(req->is_request);
 
       if (log_loggable(LOG_INFO)) {
         log_debug(LOG_INFO,
-                  "dyn: close c %d schedule swallow of req %" PRIu64
-                  " "
-                  "len %" PRIu32 " type %d",
+                  "dyn: close c %d req %" PRIu64 " len %" PRIu32
+                  " type %d still awaits its response",
                   conn->sd, req->id, req->mlen, req->type);
       }
     }
