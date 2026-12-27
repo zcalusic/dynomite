@@ -2205,8 +2205,8 @@ static rstatus_t test_no_quorum(struct conn *conn) {
  * At max_msgs with the free list empty, only a new client request is refused,
  * with ENOMEM: replies from the datastore and from peers, and requests from
  * peers, are still read. A refused reply used to stop reading the datastore
- * connection, with a stale errno as its error. With read repairs, which stamp
- * each message with the time, a refused request used to crash.
+ * connection, with a stale errno as its error. With read repairs a refused
+ * request used to crash, when it was stamped with the time.
  */
 static rstatus_t test_msg_limit(struct conn *conn) {
   static const struct {

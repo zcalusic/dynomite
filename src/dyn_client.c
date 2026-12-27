@@ -357,11 +357,6 @@ struct msg *req_recv_next(struct context *ctx, struct conn *conn, bool alloc) {
   }
   conn->rmsg = req;
 
-  // Record timestamps if repairs are enabled.
-  if (is_read_repairs_enabled()) {
-    req->timestamp = current_timestamp_in_millis();
-  }
-
   return req;
 }
 
@@ -1526,6 +1521,12 @@ void req_recv_done(struct context *ctx, struct conn *conn, struct msg *req,
   }
 
   req->stime_in_microsec = dn_usec_now();
+  // Record timestamps if repairs are enabled. Here, for every request: not all
+  // of those that came in one read pass req_recv_next(), and one from there
+  // can wait long for its data.
+  if (is_read_repairs_enabled()) {
+    req->timestamp = current_timestamp_in_millis();
+  }
   struct msg_tqh frag_msgq;
   TAILQ_INIT(&frag_msgq);
 

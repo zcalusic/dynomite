@@ -104,6 +104,32 @@ def check_cleanups(cluster):
             assert b'MISMATCH' not in fh.read(), n.logfile
     print("\t-{} replies all to their own requests, all freed".format(total))
 
+def check_pipelined_writes(cluster):
+    """Every write is stamped with the time, also when several come at once: a
+    write without it looks older than what is there, and is refused."""
+    print("Checking pipelined writes")
+    client = Client(cluster.nodes[0])
+    keys = ['pipelined_{}'.format(i) for i in range(20)]
+    for key in keys:
+        assert client.pipeline(('SET', key, 'one')) == [b'+OK']
+    for value in (b'two', b'three'):
+        replies = client.pipeline(*(('SET', key, value) for key in keys))
+        assert replies == [b'+OK'] * len(keys), replies
+        got = client.pipeline(*(('GET', key) for key in keys))
+        assert got == [value] * len(keys), got
+    for key in keys:
+        def written():
+            conns = replicas(cluster, key)
+            return len(conns) == 3 and all(
+                (conn.zscore(ADD_SET, key) or 0) > 0 for conn in conns)
+        wait_for('the timestamps of ' + key, written, 5)
+    replies = client.pipeline(*(('DEL', key) for key in keys))
+    assert replies == [b':1'] * len(keys), replies
+    got = client.pipeline(*(('GET', key) for key in keys))
+    assert got == [None] * len(keys), got
+    client.close()
+    print("\t-{} keys written 3 times and deleted".format(len(keys)))
+
 def replicas(cluster, key):
     """The datastore connections of the nodes that have key."""
     conns = [node.get_data_store_connection() for node in cluster.nodes]
@@ -153,6 +179,7 @@ def main():
             time.sleep(0.5)
             check_cleanups(cluster)
             check_repairs_freed(cluster)
+            check_pipelined_writes(cluster)
 
     print("All read repair tests ran fine")
     return 0
