@@ -351,9 +351,11 @@ struct msg *req_recv_next(struct context *ctx, struct conn *conn, bool alloc) {
   }
 
   req = req_get(conn);
-  if (req != NULL) {
-    conn->rmsg = req;
+  if (req == NULL) {
+    // max_msgs reached, or out of memory: conn->err is set.
+    return NULL;
   }
+  conn->rmsg = req;
 
   // Record timestamps if repairs are enabled.
   if (is_read_repairs_enabled()) {

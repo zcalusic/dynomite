@@ -2205,7 +2205,8 @@ static rstatus_t test_no_quorum(struct conn *conn) {
  * At max_msgs with the free list empty, only a new client request is refused,
  * with ENOMEM: replies from the datastore and from peers, and requests from
  * peers, are still read. A refused reply used to stop reading the datastore
- * connection, with a stale errno as its error.
+ * connection, with a stale errno as its error. With read repairs, which stamp
+ * each message with the time, a refused request used to crash.
  */
 static rstatus_t test_msg_limit(struct conn *conn) {
   static const struct {
@@ -2219,7 +2220,11 @@ static rstatus_t test_msg_limit(struct conn *conn) {
       {"peer reply", CONN_DNODE_PEER_SERVER, false, false},
       {"peer request", CONN_DNODE_PEER_CLIENT, true, false},
   };
+  const size_t ncases = sizeof(cases) / sizeof(cases[0]);
   connection_type_t type = conn->type;
+  consistency_t read_consistency = g_read_consistency;
+  consistency_t write_consistency = g_write_consistency;
+  struct msg *rmsg = conn->rmsg;
   struct msg **taken = NULL;
   size_t ntaken = 0, nfailed = 0;
 
@@ -2228,14 +2233,19 @@ static rstatus_t test_msg_limit(struct conn *conn) {
   if (take_free_msgs(conn, &taken, &ntaken) != DN_OK) return DN_ERROR;
   msg_init(msg_alloc_msgs());
 
-  for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+  g_read_consistency = g_write_consistency = DC_QUORUM;
+  for (size_t run = 0; run < 2 * ncases; run++) {
+    size_t i = run % ncases;
     struct msg *msg;
 
+    g_read_repairs_enabled = run >= ncases;
     conn->type = cases[i].type;
     conn->err = 0;
-    msg = cases[i].request ? req_get(conn) : rsp_get(conn);
+    conn->rmsg = NULL;
+    msg = cases[i].request ? req_recv_next(NULL, conn, true)
+                           : rsp_recv_next(NULL, conn, true);
     if (cases[i].refused ? msg != NULL || conn->err != ENOMEM : msg == NULL) {
-      log_error("%s: %s, err '%s'", cases[i].name,
+      log_error("%s%s: %s, err '%s'", cases[i].name, parse_mode(),
                 msg != NULL ? "allocated" : "refused", strerror(conn->err));
       nfailed++;
     }
@@ -2251,16 +2261,19 @@ static rstatus_t test_msg_limit(struct conn *conn) {
       taken[ntaken++] = msg;
     }
   }
+  g_read_repairs_enabled = false;
+  g_read_consistency = read_consistency;
+  g_write_consistency = write_consistency;
   conn->type = type;
   conn->err = 0;
+  conn->rmsg = rmsg;
 
   if (take_free_msgs(conn, &taken, &ntaken) != DN_OK) nfailed++;
   msg_init(TEST_ALLOC_MSGS_MAX);
   for (size_t i = 0; i < ntaken; i++) msg_put(taken[i]);
   dn_free(taken);
 
-  loga("msg limit runs: %zu, failed: %zu", sizeof(cases) / sizeof(cases[0]),
-       nfailed);
+  loga("msg limit runs: %zu, failed: %zu", 2 * ncases, nfailed);
   return nfailed == 0 ? DN_OK : DN_ERROR;
 }
 
